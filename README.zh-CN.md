@@ -1,255 +1,119 @@
+<div align="center">
+
 # Hi3Helper.Plugin.PerfectWorld
 
-为 [Collapse Launcher](https://github.com/CollapseLauncher/Collapse) 开发的插件集合，用于支持
-采用 **完美世界 `pw_sdk` / PatcherSDK** 更新机制的游戏。
+为 [Collapse Launcher](https://github.com/CollapseLauncher/Collapse) 开发的 **完美世界 `pw_sdk` / PatcherSDK** 第三方插件集合。
 
-[English](README.md) | 简体中文
+**《异环 / Neverness To Everness》** *（中国大陆 · Bilibili · 国际服 · 台港澳）* &nbsp;·&nbsp; **《女神异闻录：夜幕魅影 / P5X》** *（中国大陆）*
 
-当前包含：
+[English](README.md) &nbsp;|&nbsp; 简体中文 &nbsp;·&nbsp; [下载插件](https://github.com/Vohrt/Hi3Helper.Plugin.PerfectWorld/releases) &nbsp;·&nbsp; [构建与发版](https://github.com/Vohrt/Hi3Helper.Plugin.PerfectWorld/actions/workflows/release.yml) &nbsp;·&nbsp; [反馈问题](https://github.com/Vohrt/Hi3Helper.Plugin.PerfectWorld/issues)
 
-| 插件 | 游戏 | App ID |
-| ---- | ---- | ------ |
-| `Hi3Helper.Plugin.NTE` | **异环**（Neverness To Everness） | `1289` |
-| `Hi3Helper.Plugin.P5X` | **Persona 5: The Phantom X** | `1264` |
+</div>
+
+> [!IMPORTANT]
+> 本仓库由社区维护，并非 Collapse Launcher、完美世界、Hotta Studio、艾玩天地或 ATLUS 官方插件。使用中遇到的问题请在本仓库提交 Issue。
 
 ---
 
-## 目录结构
+## 支持的游戏与区服
 
-```
+| 插件 | 游戏 | 区服预设（Collapse 原生切换） | App ID | 官方启动器 |
+| ---- | ---- | ----------------------------- | ------ | ---------- |
+| `Hi3Helper.Plugin.NTE` (`NTE.dll`) | **异环**（Neverness To Everness） | `Mainland China`、`Bilibili` | `1289` | `NTELauncher\NTEGame.exe` |
+| `Hi3Helper.Plugin.NTE` (`NTE.dll`) | **异环**（Neverness To Everness） | `Global` | `3000001` | `NTEGlobal\NTEGlobalGame.exe` |
+| `Hi3Helper.Plugin.NTE` (`NTE.dll`) | **异环**（Neverness To Everness） | `TW/HK/MO` | `2000013` | `NTETW\NTETWGame.exe` |
+| `Hi3Helper.Plugin.P5X` (`P5X.dll`) | **女神异闻录：夜幕魅影**（P5X） | `Mainland China` | `1264` | `P5XLaunch\P5XGame.exe` |
+
+《异环》的 4 个区服采用 Collapse 原生多区服预设，各自指向独立的本地安装目录、插件配置与媒体缓存，切换方式与 Collapse 内置游戏保持一致。
+
+## 核心功能
+
+* **官方启动器登录 + 静默拉起**：登录认证与反作弊完全走官方启动器（无逆向登录协议或封号隐患），配合静默 INI 写入与默认 Qt 自动点击（`PwAutoClick.dll`），可免手动点击直接进入游戏并随游戏退出。
+* **MD5 强校验下载与多跳 HDiffPatch 增量更新**：支持全新安装、已有目录自动识别、`.tmp.identity` 断点续传、HTTP 206 严格校验、512 MiB 磁盘预检、进程占用保护，以及基于上游 `SharpHPatchZ` v3 的无 2 GiB 上限多跳 `HDIFF13` 差分（Dijkstra 最短下载字节路径）。
+* **版本预下载**：自动识别官方开放的 `PreReleaseStatus / Branch / Version` 预载通道，按内容寻址缓存差分与资源并在正式更新时直接复用。
+* **异环按需语音管理**：全新安装不捆绑多余语音包；更新时自动保留并增量同步磁盘上已安装的语音，亦可在游戏设置页按语种（中 / 日 / 英 / 韩）手动开关预装。
+* **原生游戏设置页与 PNG 叠加层合成器**：支持调整启动方式、图形 API（DX11 / DX12）、动态视频背景、语音偏好，以及**版本标语（Slogan）与自定义 Logo** 图层的画布分辨率、来源（`builtin` / 本地 PNG / HTTPS PNG）、X/Y 坐标、宽高与不透明度（纯 C# 零依赖 RGBA 合成）。
+* **多区服实时主页媒体与五语本地化**：拉取各区服实时背景图/视频、官方公告、轮播 Banner 与社媒入口（支持异环国际服多语言页面及台服 Iwplay 独立接口）；界面文案零反射动态跟随 Collapse 切换 `zh-CN`、`zh-TW`、`en-US`、`ja-JP`、`ko-KR`。
+* **官方 `PatcherSDK` 状态同步与完整性导出**：自动维护官方启动器记账（含 ZLib + AES-128-CBC 加密 `<RemoteContent>`、写入前自动备份最新 5 份、失败原子回滚），并提供 `CheckGameIntegrity` / `RepairGame` 原生导出。
+* **内置插件自动更新**：导入一次后，Collapse 启动时自动通过 `release` 分支双镜像检查并校验更新 `NTE.dll` / `P5X.dll`。
+
+## 界面预览
+
+| 异环（Neverness To Everness） | 女神异闻录：夜幕魅影（P5X） |
+| :---------------------------: | :-------------------------: |
+| <img alt="Collapse 中的异环主页" src="https://github.com/user-attachments/assets/c4fa96c9-304a-4eca-bb7f-cfced7cd947a" /> | <img alt="Collapse 中的 P5X 主页" src="https://github.com/user-attachments/assets/051ea68d-bede-4061-bd5f-983ae93a042b" /> |
+
+## 安装与自动更新
+
+需要 Windows 10/11 x64，以及支持 **Plugin Core API `0.1.7.0`** 的 Collapse Launcher。
+
+1. 前往 [Releases](https://github.com/Vohrt/Hi3Helper.Plugin.PerfectWorld/releases) 下载最新的 `NTE_*.zip` 和/或 `P5X_*.zip`。
+2. 打开 Collapse 的 **设置 → 插件管理**，选择导入插件压缩包 `.zip`。
+3. 重启 Collapse，在游戏列表中选择 **Neverness To Everness**（及对应区服）或 **Persona 5: The Phantom X**。
+4. 点击 **安装游戏** 或 **定位游戏** 绑定已有的官方客户端目录。
+
+> **自动更新**：导入后 Collapse 会通过双镜像（`raw.githubusercontent.com` + `github.com/.../raw/...`）读取本仓库 `release` 分支的 `manifest.json`，发现新版本后自动下载并经 MD5 校验替换。
+
+## 启动方式与设置说明
+
+在 Collapse 对应游戏的 **游戏设置 → Perfect World 插件设置** 中可按游戏/区服独立调整：
+
+| 启动方式 | 行为说明 |
+| -------- | -------- |
+| **自动点击「开始游戏」（推荐）** | 向官方 Qt 启动器注入随包内嵌的原生 `PwAutoClick.dll`，待日志就绪后触发真实的「开始游戏」按钮，可完整保留异环的进程内语音对账。需要以**管理员权限**运行 Collapse；未提权时自动回退至 `/autoplay`，注入失败时则保持启动器可见供手动点击。 |
+| **使用 `/autoplay` 快速直启** | 直接携带 `/launcher /directly /autoplay` 启动 `NTEGame.exe` / `P5XGame.exe`，无需注入，但会跳过异环的进程内语音检查。 |
+| **仅打开官方启动器** | 正常打开官方启动器，由玩家手动登录与点击开始。 |
+
+* **自定义启动参数**：在 Collapse 中填写自定义启动参数时，会自动优先尊重自定义参数（跳过图形 API 附加项与自动点击）。
+* **装饰叠加层**：异环（官方版本标语 + 可选自定义 Logo）与 P5X（可选自定义 Logo）均支持填写 `builtin`、本地 PNG 绝对路径或 `https://` PNG 链接，并自由微调画布尺寸、坐标、宽高与透明度。
+
+## 架构与从源码构建
+
+项目采用 **可复用发行商 Core + 每游戏薄插件** 架构。扩展新的 `pw_sdk` 游戏通常只需新建薄插件工程并提供 `PerfectWorldGameConfig` 与 `PerfectWorldNewsConfig`。
+
+```text
 Hi3Helper.Plugin.PerfectWorld/
-├── Hi3Helper.Plugin.Core/        # Collapse 插件 SDK（git 子模块，指向上游官方仓库）
-├── SharpHDiffPatch.Core/         # HDiffPatch 打补丁器（git 子模块，内置分叉，含 >2 GB 修复）
-├── Hi3Helper.PerfectWorld.Core/  # 可复用的“完美世界”发行商核心（程序集：PerfectWorld.Core）
-│   ├── Utils/PatcherXml0.cs      #   PatcherXML0 清单解码器（AES-128-CBC + zlib）
-│   ├── PerfectWorldGameConfig.cs #   每游戏配置 + CDN URL 构造
-│   └── Management/               #   版本管理器 + 内容寻址下载与 HDiffPatch 增量引擎
-├── Hi3Helper.Plugin.NTE/         # 异环的薄插件（程序集：NTE）
-│   ├── Management/PresetConfig/  #   异环专属数据（App ID、CDN、可执行文件路径、启动参数）
-│   ├── SelfUpdate.cs             #   插件内自更新端点（release 分支）
-│   └── Properties/PublishProfiles/
-├── Hi3Helper.Plugin.P5X/         # P5X 的薄插件（程序集：P5X）
-│   ├── Management/PresetConfig/  #   P5X 专属数据（App ID、CDN、可执行文件路径、启动参数）
-│   ├── SelfUpdate.cs             #   插件内自更新端点（release 分支）
-│   └── Properties/PublishProfiles/
-├── Hi3Helper.Plugin.PerfectWorld.slnx
-├── CompileAOTAndShip.bat         # 一键 NativeAOT 编译 + 生成索引（可选 NTE 或 P5X）
-└── Indexer.exe                   # 生成 Collapse 识别所需的插件清单
+├── Hi3Helper.Plugin.Core/        # Collapse 插件 SDK 子模块（API 0.1.7.0）
+├── SharpHDiffPatch.Core/         # 上游 SharpHPatchZ v3 子模块（无 2 GiB 上限）
+├── Hi3Helper.PerfectWorld.Core/  # 发行商 Core（下载、多跳差分、预下载、媒体、PNG 合成、五语本地化、PwAutoClick）
+├── Hi3Helper.Plugin.NTE/         # 异环薄插件（国服 / B 站 / 国际服 / 台港澳四预设）
+├── Hi3Helper.Plugin.P5X/         # P5X 薄插件（国服预设）
+├── scripts/                      # 包内容/PE32+ 门禁与原生 COM ABI 冒烟测试脚本
+├── CompileAOTAndShip.bat         # 一键 NativeAOT 编译 + Indexer + 门禁自检
+└── Indexer.exe                   # Collapse 官方 PluginPackerAndIndexer（v1.3.0）
 ```
 
-设计沿用官方插件仓库的思路：在**可复用的发行商核心**之上放一个只含游戏专属数据的**薄插件**。
-要支持另一款 `pw_sdk` 游戏，通常只需新建一个薄插件工程，提供它的 App ID、CDN 域名和启动参数即可，
-其余逻辑由 `PerfectWorld.Core` 负责。**NTE** 与 **P5X** 两个插件正是这样构建的，共享同一套核心、
-下载/打补丁引擎与启动驱动。
+### 环境要求
 
-## 环境要求
+* [.NET SDK **11.0**](https://dotnet.microsoft.com/download/dotnet/11.0)
+* NativeAOT 发布需安装带 **“使用 C++ 的桌面开发”** 工作负载的 **Visual Studio 2022/2026**（提供 `link.exe` 与 Windows SDK）
 
-* [.NET SDK **10.0**](https://dotnet.microsoft.com/download/dotnet/10.0) 或更新版本
-* 若要进行 NativeAOT 发布：安装带有 **“使用 C++ 的桌面开发”** 工作负载的 **Visual Studio 2022/2026**
-  （提供本机链接器 `link.exe` 与 Windows SDK）
+### 编译与门禁验证
 
-## 获取源码
+```powershell
+# 递归克隆仓库（含子模块）
+git clone --recursive https://github.com/Vohrt/Hi3Helper.Plugin.PerfectWorld.git
 
-本仓库通过 git 子模块引用 Collapse 插件 SDK 与一份打过补丁的 `SharpHDiffPatch.Core`，请**递归克隆**：
-
-```bash
-git clone --recursive https://github.com/<你>/Hi3Helper.Plugin.PerfectWorld.git
-```
-
-如果已经克隆但没加 `--recursive`：
-
-```bash
-git submodule update --init --recursive
-```
-
-## 编译
-
-### 快速编译检查（托管，非 AOT）
-
-```bash
+# 快速托管编译检查
 dotnet build Hi3Helper.Plugin.PerfectWorld.slnx -c Debug
+
+# 一键 NativeAOT 编译 + 打包索引 + 门禁自检（1=NTE, 2=P5X；1=体积, 2=速度, 3=调试, 4-6=无反射）
+.\CompileAOTAndShip.bat 1 2
 ```
 
-### 正式发布（NativeAOT，需在 *x64 Native Tools 命令提示符* 中运行）
+等价手动发布命令（请使用 `/p:PluginVersion=...`，切勿传入全局 `/p:Version=...`，避免覆盖子模块 `Hi3Helper.Plugin.Core` 的 `0.1.7.0` 标准版本）：
 
-```bat
-CompileAOTAndShip.bat 1 2
+```powershell
+dotnet publish Hi3Helper.Plugin.NTE/Hi3Helper.Plugin.NTE.csproj -c Release -r win-x64 /p:PublishProfile=ReleasePublish-O2 /p:PluginVersion=1.1.0
+.\Indexer.exe Hi3Helper.Plugin.NTE\publish\Release
+.\scripts\Test-PerfectWorldPackage.ps1 -PublishDir Hi3Helper.Plugin.NTE\publish\Release -Game NTE -ExpectedPluginVersion 1.1.0
+.\scripts\Test-PerfectWorldNativePlugin.ps1 -DllPath Hi3Helper.Plugin.NTE\publish\Release\NTE.dll -Game NTE -ExpectedPluginVersion 1.1.0
 ```
 
-不带参数运行会进入交互式选择：**先选择要编译的游戏**（`1` NTE、`2` P5X），再选择优化档位
-（`1` 体积、`2` 速度、`3` 调试、`4-6` = 对应档位 + 实验性的“无反射”模式）。也可按位置直接传参
-`CompileAOTAndShip.bat <游戏> <优化档位>`（例如 `1 2` = NTE + 速度）。
-产物（含已生成的索引清单）位于 `Hi3Helper.Plugin.<NTE|P5X>\publish\<配置名>`。
-
-等价的手动发布命令（按需替换成对应游戏的工程）：
-
-```bash
-# NTE
-dotnet publish Hi3Helper.Plugin.NTE/Hi3Helper.Plugin.NTE.csproj -c Release -r win-x64 -p:PublishProfile=ReleasePublish-O2
-# P5X
-dotnet publish Hi3Helper.Plugin.P5X/Hi3Helper.Plugin.P5X.csproj -c Release -r win-x64 -p:PublishProfile=ReleasePublish-O2
-```
-
-它会产出 Collapse 加载的原生 COM 动态库——**`NTE.dll`** 或 **`P5X.dll`**（各自导出 `TryGetApiExport`）。
-
-## 生成发布包
-
-Collapse 以一个由 **`Indexer.exe`** 生成的小体积发布包来分发插件：它读取发布好的插件，写出
-`manifest.json`（插件名、作者、版本、图标以及逐资源的 MD5 表），把每个文件单独用 **Brotli** 压缩为
-`.br`，再存进一个命名为 `<SHORT>_<版本>_API-<标准版本>_<yyyyMMdd>.zip` 的 zip，其中 `<SHORT>` 为插件短名
-（`NTE` 或 `P5X`）：
-
-```
-NTE_1.0.0.0_API-0.1.5.0_20260724.zip
-P5X_1.0.0.0_API-0.1.5.0_20260724.zip
-```
-
-### 本地
-
-`CompileAOTAndShip.bat` 在发布后已经会自动运行 Indexer，因此发布包会出现在已发布 DLL 旁边，即
-`Hi3Helper.Plugin.NTE\publish\Release\`。要针对任意发布目录手动（重新）生成：
-
-```bat
-Indexer.exe Hi3Helper.Plugin.NTE\publish\Release
-```
-
-
-## 安装到 Collapse
-
-把发布产物（已建立索引的 `publish\Release` 文件夹，内含插件 DLL——`NTE.dll` 或 `P5X.dll`——及生成的清单）
-复制到 Collapse 的插件目录，然后重启 Collapse。插件会注册游戏、图标/海报、安装/更新流程以及启动动作。
-
-## 自动更新（插件自更新）
-
-插件一旦安装，Collapse 就会自动保持其为最新——无需每次发版都手动重新复制。启动时，Collapse 会把一份很小的
-`manifest.json` 交给插件的自更新器（`SelfUpdate.cs`，一个 `PluginSelfUpdateBase`）；它将其与本地文件比对，
-当有更新的构建发布时，就下载发生变化的插件 DLL（`NTE.dll` / `P5X.dll`），并在替换前按 MD5 校验。
-
-更新端点是本仓库 **`release` 分支**下的每插件目录，通过同一份内容的两个镜像读取（`raw.githubusercontent.com`
-为主，`github.com/.../raw/...` 为兜底）：
-
-```
-https://raw.githubusercontent.com/<owner>/Hi3Helper.Plugin.PerfectWorld/release/<SHORT>/manifest.json
-https://raw.githubusercontent.com/<owner>/Hi3Helper.Plugin.PerfectWorld/release/<SHORT>/<SHORT>.dll
-```
-
-其中 `<SHORT>` 为 `NTE` 或 `P5X`。这些目录由 **Release Plugin** 工作流自动填充——它在每次发版时把新构建的
-`manifest.json` + 插件 DLL 推送到 `release` 分支。端点在每个插件的 `SelfUpdate.cs` 中硬编码，因此若你 fork
-本仓库，应把它们改指向你自己的 `release` 分支。
-
-## 原理
-
-完美世界 PatcherSDK 的文件清单以 `PatcherXML0` 加密分发：
-
-* 主体 = `AES-128-CBC( zlib.deflate(xml) + PKCS7 )`，前面带 12 字节魔数和解压后大小。
-* **密钥** = `"<appId>@Patcher"` 用 `'0'` 右补齐到 16 字节（异环 → `1289@Patcher0000`，P5X → `1264@Patcher0000`）。
-* **IV**  = `"PatcherSDK"` 用 `'0'` 右补齐到 16 字节（`PatcherSDK000000`）。
-
-`PerfectWorld.Core` 会拉取 `config.xml`，下载并解密带版本号的 `ResList.bin.zip`，再从
-`.../<branch>/Res/<md5[0]>/<md5>.<filesize>` 下载每个内容寻址文件并校验 MD5。每款游戏之间只有 App ID、CDN
-域名和资源分支不同（异环 → `yhcdn*.wmupd.com` 上的 `publish_PC`；P5X → `nsywl-client-dev*.wmupd.com` 上的
-`CN_OB_OFFICIAL`）。
-
-**增量更新（HDiffPatch）。** 更新时，`PerfectWorld.Core` 还会拉取并解密带版本号的 `lastdiff.bin` 补丁清单。
-对每个发生变化的文件，它会查找一个二进制差分补丁——其源 MD5 与本地文件一致、目标 MD5 与目标文件一致；
-若存在这样的补丁（且体积小于整文件下载），就只下载这个很小的 `HDIFF13` 补丁块，用仓库内置的
-[`SharpHDiffPatch.Core`](https://github.com/Vohrt/SharpHDiffPatch.Core) 分叉（一个 git 子模块）在本地应用，
-并按 MD5 校验结果。正是这个分叉让大文件更新保持很小：上游打补丁器会把每个补丁的输出缓冲进单个内存流，
-一旦目标文件大于约 2 GiB 就会抛异常——于是在修复之前，每个超过该大小的变化文件（异环的 `.pak`/`.ucas` 分块
-往往 4–7 GB）都会悄悄回退为整包重下，把约 160 MB 的增量更新硬生生变成约 17 GB。该分叉对输出缓存做了滑窗处理，
-使这些数 GB 的大文件能在有限内存（约 256 MiB）下正确打补丁。若某文件没有可用补丁，或补丁应用/校验失败，则自动
-回退为整文件内容寻址下载；若整个 `lastdiff` 清单不可用，则回退到经典的全文件对账。这样即便异环的 UE5 IoStore
-把所有内容打包进几个数 GB 的 `.pak`/`.ucas` 大文件，增量更新的下载量依然很小。
-
-**更新体积的显示**也会据此计算：在估算某次更新的剩余下载量时，`PerfectWorld.Core` 会为每个存在可用补丁的变化文件
-扣减相应的补丁体积，因此开始更新前显示的数值就是真实的、很小的增量传输量，而不是每个变化的数 GB 大文件的完整体积。
-
-**启动器内容（背景、资讯、轮播、社媒）。** 插件还会直接用完美世界的线上网页数据填充 Collapse 的主页
-（异环取自 `yh.wanmei.com`，P5X 取自 `p5x.wanmei.com`）——`pw_sdk` 没有公开的 launcher-media JSON 接口，
-因此每一项都取自官方启动器自身所用的来源：
-
-* **背景图与背景视频**——取自启动器自己的 `bgimgs` 资源（`Version.ini` → `AllFiles.xml` → `config.json`）。
-  静态图片与视频片段会被下载、解压并按内容寻址缓存，再以本地文件形式提供给 Collapse（默认显示图片，
-  视频作为可切换的第二背景）。
-* **资讯**——从公开的启动器页面解析出三栏（新闻 / 公告 / 活动）。
-* **轮播 Banner**——从站点的 `gameSwiper` 数据解析（Banner 图片 + 跳转链接）。
-* **社交媒体**——侧边栏条目（官方微博、官方 QQ 群、官方微信、TapTap、好游快爆、塔吉多、官方客服），
-  配自带的内嵌 SVG 图标，并在可用时附上二维码图片。
-
-以上全部只依赖 AOT 安全的基础设施（`[GeneratedRegex]`、`JsonDocument`、`System.IO.Compression`），
-不引入任何第三方依赖。每一步都是尽力而为：若某个来源不可达，插件就跳过该元素，Collapse 会回退到内嵌海报。
-
-**游戏拉起（依赖官方启动器 + 静默启动）。** 对**两款游戏**而言，账号登录都不由游戏本体负责——登录界面、
-反作弊初始化，以及把登录 token 交接给游戏的整套流程，都在完美世界自己的启动器程序里，因此直接启动裸游戏
-可执行文件只会打开游戏却不弹登录框。为此插件会在**安装/修复时一并安装官方启动器，并通过它来启动**；
-于是「安装完成」需要同时具备游戏运行库*和*启动器入口，此前那种没有启动器的安装会被判为*未安装*，直到一次修复
-把启动器补齐。随后由一套共享的、配置驱动的**静默启动**让启动器不干扰体验：在每次启动前，插件会修改启动器自己
-那份用户可写的设置文件（`…\UserData\Config\Config.ini`），令其自动登录、自动拉起游戏并随游戏一同退出
-（退出后不再弹回）；同时**跟踪真正的游戏进程**而非那个瞬间退出的启动器外壳（外壳在拉起游戏后约 1 秒即退出）。
-启动器会以**正常窗口**方式启动，在这段短暂的自动登录启动过程中保持可见；在默认的自动点击路径下，一旦「开始游戏」
-按钮被按下，启动器便会自行最小化到托盘——与官方启动器在手动点击后的行为完全一致——并随游戏一同退出。
-
-两款游戏的具体差异：
-
-* **异环**（UE5，`HTGame.exe`）。启动器取自其自更新清单（`.../publish_ob/launcher/Version.ini` → `AllFiles.xml`），
-  解压到 `NTELauncher\`（约 670 个各自 zip 压缩的文件，约 237 MB；清单里长度为 0 的条目带有错误的占位校验和，
-  改用「是否为空」而非 MD5 来校验）；启动会以安装根目录作为工作目录**直接运行** `NTELauncher\NTEGame.exe`——
-  而非那个薄壳 `NTELauncher.exe`（它只是定位补丁器后再拉起 `NTEGame.exe /launcher /directly`，插件把这一命令行
-  逐字复刻并省去这个多余的中间进程）。「安装完成」需要同时具备 `HTGameBase.dll` 和 `NTEGame.exe`。默认情况下插件
-  会通过 DLL 注入**自动点击**启动器的「开始游戏」按钮（见下文「启动器自动点击」）；若该方式不可用，则回退到传入
-  `/autoplay`——它能免手动点击自动进入游戏，但会让 `NTEGame.exe` 跳过其进程内的资源更新器。由于默认的自动点击路径
-  会运行该进程内更新器，插件只安装本体，并把所有语音包**延迟**到游戏内按需下载（详见下文「按需语音」）。
-* **P5X**（Unity IL2CPP，`client\pc\P5X.exe`）。插件会直接运行 `P5XLaunch\P5XGame.exe`。默认情况下通过 DLL 注入
-  **自动点击**「开始游戏」（见下文「启动器自动点击」）；回退方式为 `/launcher /directly /autoplay`。无论哪种方式，
-  关键都在于那一次点击：P5X 的启动器是否自动进入游戏由*服务端*控制（`canAutoPlay=false`），仅改 INI 并不足够，
-  否则会停在「开始游戏」按钮处——真实的按钮点击（自动点击）或 `/autoplay` 覆盖都能越过它。「安装完成」需要同时
-  具备 `GameAssembly.dll` 和 `P5XGame.exe`。
-
-**按需语音（异环）——不预装任何语音，游戏在初始化时自行下载所需语音。** 插件只安装本体，并把所有
-按语言划分的语音包（`pakchunk101/102/103/104` = 中 / 日 / 英 / 韩，位于 `Content/TagPatchPaks/`，由
-`DeferredContentPathMarkers` 匹配、`DeferredContentKeepMarkers` 留空）全部**延迟**下载，因此异环的安装体积比
-一次性打包全部语言小若干 GB。随后由 `NTEGame.exe` 的初始化流程按当前系统语言选择并下载对应语音——这是最合适的
-默认行为，而不是在所有系统上都强装中文。之所以可行，是因为**默认的自动点击启动路径**（见下文）会让 `NTEGame.exe`
-运行其正常的进程内资源/语音对账——正是 `/autoplay` 会跳过的那一步——从而按需下载所选语言。为避免该对账陷入
-「更新失败」死循环，插件会在每次安装/更新后伪造原生 `PatcherSDK` 状态文件（`config.xml` / `ResList.xml` /
-`tmp\client.xml`，即 `WritePatcherState = true`），把本体记录为已安装、语音记录为尚未安装（即空的
-`<BaseVerson>`）；否则补丁器会看到本地版本 0.0，认为整个版本缺失而陷入死循环。（早期版本曾把这种延迟与去掉
-`/autoplay` 搭配，但由于 `/autoplay` 会跳过进程内更新器，语音从未被对账、游戏陷入「更新失败」死循环，因而被回退、
-改为打包全部语音。当前基于 DLL 注入的自动点击路径会运行该更新器，按需语音功能因而得以恢复。）
-
-**启动器自动点击（DLL 注入）——默认的启动方式。** 传入 `/autoplay` 虽能自动进入游戏，却有副作用：在异环上它会让
-`NTEGame.exe` 跳过其进程内的资源更新器（即上文的语音隐患）。为避免它，插件的**默认**启动方式是以程序化方式点击
-启动器真正的「开始游戏」按钮：
-
-* **注入了什么。** 一个极小的原生辅助库 **`PwAutoClick.dll`**（x64，静态链接 CRT，仅依赖 `KERNEL32.dll`）。其源码位于
-  `Hi3Helper.PerfectWorld.Core/Native/PwAutoClick/`；编译好的 DLL 作为资源嵌入 `PerfectWorld.Core.dll`，启动时释放到
-  `%TEMP%\CollapsePwPlugin\`，再经 `CreateRemoteThread` + `LoadLibraryW` 载入官方启动器（`NTEGame.exe` / `P5XGame.exe`）。
-* **如何完成点击。** 两个启动器都是 Qt 5.15.17 应用，其开始按钮运行 QML 槽
-  `BackgroudStageScheduler.gameActionBtnClicked()`（厂商拼写——第二个 *n* 确实缺失）。`BackgroudStageScheduler` 是一个
-  通过 `QQmlContext::setContextProperty(const QString&, QObject*)` 暴露给 QML 的 C++ `QObject`。该 DLL 通过 IAT 挂钩这个
-  Qt 导出来捕获对象指针；随后，一旦启动器日志出现 `all ready, wait for start game`（插件会读取启动器日志并置位一个
-  DLL 正在等待的具名 `Event`），它便调用 `QMetaObject::invokeMethod(obj, "gameActionBtnClicked", Qt::QueuedConnection)`
-  在启动器的 GUI 线程上触发点击。这样启动器会走它**正常**的流程——包含资源检查——与手动点击完全一致，不带任何
-  `/autoplay` 捷径。
-* **需要管理员权限。** 官方启动器被强制以管理员运行，因此注入它也需要 Collapse 同样以管理员运行；否则会跳过自动点击，
-  改用 `/autoplay` 回退。
-* **回退阶梯（绝不会让你卡住）。** 若自动点击无法启用（Collapse 非管理员，或嵌入的 DLL 无法准备），插件改用旧的
-  `/autoplay` 路径。若*尝试*注入但失败，则启动器以**不带** `/autoplay` 的方式启动并保持可见，好让你自己点击
-  「开始游戏」。若注入成功但点击始终未触发，启动器会停留在按钮界面——直接手动点击即可。
-* **诊断信息。** 该 DLL 会写入 `%TEMP%\CollapsePwPlugin\PwAutoClick.log`（符号解析、挂钩数量、对象捕获、`invokeMethod`
-  结果）；插件则以 `[PWAutoClick]` 前缀记录注入状态。两者均可安全删除。
-* **如何关闭 / 回退。** 在对应游戏的预设（`NteCnPresetConfig.cs` / `P5xCnPresetConfig.cs`）中设 `LauncherAutoClickEnabled =
-  false` 并重新编译，即可强制使用已验证的 `/autoplay` 行为。用户自定义的启动参数也会自动关闭自动点击（你的参数会被
-  原样使用）。
-* **编译原生 DLL。** 普通的插件编译**无需** C++ 工具链——已提交的 `Native/PwAutoClick.dll` 会被原样嵌入。若你修改了
-  C++ 源码，请在具备 *x64 Native Tools* 环境的命令行中运行 `Hi3Helper.PerfectWorld.Core/Native/PwAutoClick/build.ps1`
-  重新生成它，然后再编译插件。
-
+* `Hi3Helper.PerfectWorld.Core/Native/PwAutoClick.dll` 已预编译并提交，普通构建无需手动编译 C++；仅在修改 C++ 源码后在 *x64 Native Tools* 命令行执行 `Hi3Helper.PerfectWorld.Core/Native/PwAutoClick/build.ps1` 重建即可。
+* 正式版本通过 `.github/workflows/release.yml` 自动完成 NativeAOT 发布、去符号、官方索引、PE32+ 与 COM ABI 门禁、GitHub Releases 发布及 `release` 分支自更新 CDN 同步。
 
 ## 致谢与许可
 
-* 基于 [Collapse Launcher 插件 SDK](https://github.com/CollapseLauncher/Hi3Helper.Plugin.Core) 构建。
-* 以 [MIT 许可证](LICENSE) 发布。
-
-> 本项目为非官方、粉丝制作的兼容性插件。所有游戏素材与商标归各自权利人所有，
-> 与游戏的开发商 / 发行商无任何隶属或背书关系。
+* 基于 [Hi3Helper.Plugin.Core](https://github.com/CollapseLauncher/Hi3Helper.Plugin.Core) 与 [SharpHDiffPatch.Core](https://github.com/CollapseLauncher/SharpHDiffPatch.Core) 构建。
+* 源代码以 [MIT 许可证](LICENSE) 发布；所有游戏素材与商标归各自权利人所有。
