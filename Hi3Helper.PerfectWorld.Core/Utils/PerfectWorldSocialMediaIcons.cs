@@ -21,24 +21,37 @@ namespace Hi3Helper.PerfectWorld.Core.Utils;
 internal static class PerfectWorldSocialMediaIcons
 {
     /// <summary>Resolve a human-friendly display name for a platform key (the <c>icon-XXX</c> class).</summary>
-    internal static string ResolveDisplayName(string? key)
+    internal static string ResolveDisplayName(string? key, string? fallbackTip = null)
     {
-        return key?.Trim().ToLowerInvariant() switch
+        string normalized = key?.Trim().ToLowerInvariant() ?? string.Empty;
+        string? mapped = normalized switch
         {
-            "weibo"  => "官方微博",
-            "qq"     => "官方 QQ 群",
-            "wechat" => "官方微信",
-            "taptap" => "TapTap",
-            "hykb"   => "好游快爆",
-            "tjd"    => "塔吉多",
-            "kf"     => "官方客服",
-            // P5X (share-box) keys:
-            "sina"   => "官方微博",
-            "weixin" => "官方微信",
-            "bbs"    => "官方网站",
-            "pay"    => "官方充值中心",
-            _        => string.IsNullOrWhiteSpace(key) ? "官方社区" : key.Trim()
+            "weibo" or "sina"           => "官方微博",
+            "qq"                        => "官方 QQ 群",
+            "wechat" or "weixin"        => "官方微信",
+            "taptap"                    => "TapTap",
+            "hykb"                      => "好游快爆",
+            "tjd"                       => "塔吉多",
+            "kf" or "service" or "cs"   => "官方客服",
+            "bbs" or "web" or "home"    => "官方网站",
+            "pay"                       => "官方充值中心",
+            "x" or "twitter"            => "X (Twitter)",
+            "youtube" or "ytb" or "yt"  => "YouTube",
+            "discord" or "dc"           => "Discord",
+            "facebook" or "fb"          => "Facebook",
+            "instagram" or "ins" or "ig"=> "Instagram",
+            "tiktok" or "tt"            => "TikTok",
+            "reddit"                    => "Reddit",
+            "twitch"                    => "Twitch",
+            "line"                      => "LINE",
+            "bahamut" or "baha"         => "巴哈姆特",
+            "bilibili" or "bili"        => "Bilibili",
+            _                           => null
         };
+
+        if (mapped != null) return mapped;
+        if (!string.IsNullOrWhiteSpace(fallbackTip)) return fallbackTip.Trim();
+        return string.IsNullOrWhiteSpace(key) ? "Official Community" : key.Trim();
     }
 
     /// <summary>Resolve the UTF-8 bytes of the inline SVG icon for a platform key.</summary>
@@ -46,19 +59,24 @@ internal static class PerfectWorldSocialMediaIcons
     {
         string svg = key?.Trim().ToLowerInvariant() switch
         {
-            "weibo"  => Weibo,
-            "qq"     => Qq,
-            "wechat" => Wechat,
-            "taptap" => Taptap,
-            "hykb"   => Hykb,
-            "tjd"    => Tjd,
-            "kf"     => Kf,
-            // P5X (share-box) keys reuse the shared glyphs where they overlap:
-            "sina"   => Weibo,
-            "weixin" => Wechat,
-            "bbs"    => Bbs,
-            "pay"    => Pay,
-            _        => Fallback
+            "weibo" or "sina"           => Weibo,
+            "qq"                        => Qq,
+            "wechat" or "weixin"        => Wechat,
+            "taptap"                    => Taptap,
+            "hykb"                      => Hykb,
+            "tjd"                       => Tjd,
+            "kf" or "service" or "cs"   => Kf,
+            "bbs" or "web" or "home"    => Bbs,
+            "pay"                       => Pay,
+            "x" or "twitter"            => XTwitter,
+            "youtube" or "ytb" or "yt"  => YouTube,
+            "discord" or "dc"           => Discord,
+            "facebook" or "fb"          => Facebook,
+            "instagram" or "ins" or "ig"=> Instagram,
+            "tiktok" or "tt"            => TikTok,
+            "reddit"                    => Reddit,
+            "bilibili" or "bili"        => Bilibili,
+            _                           => Fallback
         };
 
         return Encoding.UTF8.GetBytes(svg);
@@ -119,6 +137,49 @@ internal static class PerfectWorldSocialMediaIcons
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\">" +
         "<circle cx=\"12\" cy=\"12\" r=\"9\" fill=\"#fff\"/>" +
         "<path fill=\"#222\" d=\"M8.6 6.5l3.4 4.2 3.4-4.2h1.7l-3.6 4.5H17v1.2h-3.4v1.2H17v1.2h-3.4V17.5h-1.7v-2.4H8.6v-1.2h3.3v-1.2H8.6v-1.2h2.4L7.4 6.5h1.2z\"/></svg>";
+
+    private const string XTwitter =
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\">" +
+        "<path fill=\"#fff\" d=\"M18.2 3h3.3l-7.2 8.2L22.8 21h-6.6l-5.2-6.8L5 21H1.7l7.7-8.8L1.2 3h6.8l4.7 6.2L18.2 3zm-1.2 16h1.8L7.1 4.9H5.2L17 19z\"/></svg>";
+
+    private const string YouTube =
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\">" +
+        "<rect x=\"2\" y=\"5\" width=\"20\" height=\"14\" rx=\"4\" fill=\"#fff\"/>" +
+        "<polygon points=\"10,8.8 16.2,12 10,15.2\" fill=\"#222\"/></svg>";
+
+    private const string Discord =
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\">" +
+        "<path fill=\"#fff\" d=\"M19.5 5.4A16.5 16.5 0 0 0 15.4 4l-.5 1a15 15 0 0 0-5.8 0L8.6 4A16.5 16.5 0 0 0 4.5 5.4C2 9.2 1.3 12.9 1.6 16.5a16.7 16.7 0 0 0 5 2.5l1.1-1.7-1.6-.8.4-.3c3.3 1.5 6.9 1.5 10.2 0l.4.3-1.6.8 1.1 1.7a16.7 16.7 0 0 0 5-2.5c.4-4.2-.7-7.8-2.1-11.1z\"/>" +
+        "<circle cx=\"9\" cy=\"12.8\" r=\"1.4\" fill=\"#222\"/>" +
+        "<circle cx=\"15\" cy=\"12.8\" r=\"1.4\" fill=\"#222\"/></svg>";
+
+    private const string Facebook =
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\">" +
+        "<circle cx=\"12\" cy=\"12\" r=\"9.5\" fill=\"#fff\"/>" +
+        "<path fill=\"#222\" d=\"M13.5 21v-7.2h2.4l.4-2.8h-2.8V9.2c0-.8.2-1.4 1.4-1.4h1.5V5.3c-.3 0-1.2-.1-2.2-.1-2.2 0-3.7 1.3-3.7 3.8V11H8v2.8h2.5V21h3z\"/></svg>";
+
+    private const string Instagram =
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\">" +
+        "<rect x=\"3\" y=\"3\" width=\"18\" height=\"18\" rx=\"5\" fill=\"#fff\"/>" +
+        "<circle cx=\"12\" cy=\"12\" r=\"4\" fill=\"none\" stroke=\"#222\" stroke-width=\"1.8\"/>" +
+        "<circle cx=\"17.2\" cy=\"6.8\" r=\"1.2\" fill=\"#222\"/></svg>";
+
+    private const string TikTok =
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\">" +
+        "<path fill=\"#fff\" d=\"M15.6 3h2.8a4.7 4.7 0 0 0 3.6 3.5v2.8a7.4 7.4 0 0 1-3.6-1.1v6.2a5.7 5.7 0 1 1-5.7-5.7c.4 0 .8 0 1.2.1v2.9a2.9 2.9 0 1 0 1.7 2.7V3z\"/></svg>";
+
+    private const string Reddit =
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\">" +
+        "<circle cx=\"12\" cy=\"13\" r=\"7.5\" fill=\"#fff\"/>" +
+        "<circle cx=\"9.4\" cy=\"12.5\" r=\"1.2\" fill=\"#222\"/>" +
+        "<circle cx=\"14.6\" cy=\"12.5\" r=\"1.2\" fill=\"#222\"/>" +
+        "<path d=\"M9 16c1 .9 5 .9 6 0\" stroke=\"#222\" stroke-width=\"1.3\" fill=\"none\" stroke-linecap=\"round\"/></svg>";
+
+    private const string Bilibili =
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\">" +
+        "<path fill=\"#fff\" d=\"M7.4 3.4l2.1 2.1h5l2.1-2.1 1.3 1.3-1.4 1.4H18a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3v-8a3 3 0 0 1 3-3h1.5L6.1 4.7l1.3-1.3z\"/>" +
+        "<rect x=\"7.5\" y=\"10.5\" width=\"2.2\" height=\"3.2\" rx=\"1\" fill=\"#222\"/>" +
+        "<rect x=\"14.3\" y=\"10.5\" width=\"2.2\" height=\"3.2\" rx=\"1\" fill=\"#222\"/></svg>";
 
     private const string Fallback =
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\">" +

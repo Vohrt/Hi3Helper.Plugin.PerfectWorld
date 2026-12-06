@@ -9,6 +9,7 @@ using Hi3Helper.Plugin.Core.Management;
 using Hi3Helper.Plugin.Core.Management.Api;
 using Hi3Helper.Plugin.Core.Management.PresetConfig;
 using Hi3Helper.PerfectWorld.Core;
+using Hi3Helper.PerfectWorld.Core.Localization;
 using Hi3Helper.PerfectWorld.Core.Management;
 using Hi3Helper.PerfectWorld.Core.Management.Api;
 
@@ -135,13 +136,10 @@ public partial class P5xCnPresetConfig : PluginPresetConfigBase
     [field: AllowNull] [field: MaybeNull] public override string GameRegistryKeyName => field ??= "P5X";
     [field: AllowNull] [field: MaybeNull] public override string ProfileName => field ??= "PersonaFiveThePhantomX";
 
-    [field: AllowNull]
-    [field: MaybeNull]
-    public override string ZoneDescription =>
-        field ??= "《Persona 5: The Phantom X》(P5X) 是一款由 ATLUS 授权、完美世界发行的都市奇幻角色扮演游戏。";
+    public override string ZoneDescription => PerfectWorldLocalization.Get("P5x.ZoneDesc");
 
     [field: AllowNull] [field: MaybeNull] public override string ZoneName => field ??= "Mainland China";
-    [field: AllowNull] [field: MaybeNull] public override string ZoneFullName => field ??= "Persona 5: The Phantom X (中国大陆)";
+    public override string ZoneFullName => PerfectWorldLocalization.Get("P5x.ZoneFullName.CN");
     [field: AllowNull] [field: MaybeNull] public override string ZoneLogoUrl => field ??= "";
     [field: AllowNull] [field: MaybeNull] public override string ZonePosterUrl => field ??= "";
 

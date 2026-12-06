@@ -6,7 +6,13 @@ using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 
+using Hi3Helper.PerfectWorld.Core.Localization;
+
 namespace Hi3Helper.PerfectWorld.Core.Management;
+
+/// <summary>Thrown when another operation holds the install directory lock or a game/launcher process is running.</summary>
+internal sealed class PerfectWorldBusyException(string message, Exception? innerException = null)
+    : IOException(message, innerException);
 
 /// <summary>
 ///     Disk-space pre-flight planner and cross-process directory lock for install, update, preload and repair tasks.
@@ -67,14 +73,12 @@ internal static class PerfectWorldDownloadSpace
         long available = drive.AvailableFreeSpace;
         if (available < required)
         {
-            throw new IOException(
-                string.Format(
-                    CultureInfo.InvariantCulture,
-                    "Insufficient disk space on drive '{0}'. Required {1:F2} GiB (including {2:F0} MiB reserve), available {3:F2} GiB.",
-                    driveRoot,
-                    required / (1024.0 * 1024.0 * 1024.0),
-                    reserve / (1024.0 * 1024.0),
-                    available / (1024.0 * 1024.0 * 1024.0)));
+            throw new IOException(PerfectWorldLocalization.Format(
+                "Error.InsufficientDiskSpaceFmt",
+                driveRoot,
+                required / (1024.0 * 1024.0 * 1024.0),
+                reserve / (1024.0 * 1024.0),
+                available / (1024.0 * 1024.0 * 1024.0)));
         }
     }
 
@@ -99,8 +103,8 @@ internal static class PerfectWorldDownloadSpace
         }
         catch (IOException ex)
         {
-            throw new IOException(
-                $"Another install, update, preload, or repair operation is already active for '{installPath}'.", ex);
+            throw new PerfectWorldBusyException(
+                PerfectWorldLocalization.Format("Error.DirectoryBusyFmt", installPath), ex);
         }
     }
 

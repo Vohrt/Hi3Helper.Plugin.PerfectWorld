@@ -46,6 +46,9 @@ public sealed class PerfectWorldRemoteConfig
     /// <summary>Target resource version advertised for pre-download (<c>&lt;PreReleaseVersion&gt;</c>, e.g. <c>1.5.0</c>).</summary>
     public string PreReleaseVersion { get; init; } = string.Empty;
 
+    /// <summary>Raw remote <c>config.xml</c> XML string (BOM stripped), preserved for <c>&lt;RemoteContent&gt;</c> state persistence.</summary>
+    public string RawXml { get; init; } = string.Empty;
+
     /// <summary>True when <c>config.xml</c> actively advertises an open preload on a valid branch.</summary>
     public bool HasActivePreRelease =>
         string.Equals(PreReleaseStatus, "start", StringComparison.OrdinalIgnoreCase) &&
@@ -54,7 +57,8 @@ public sealed class PerfectWorldRemoteConfig
 
     public static PerfectWorldRemoteConfig Parse(string xml)
     {
-        var root = XDocument.Parse(xml.TrimStart('\uFEFF')).Root
+        string normalizedXml = xml.TrimStart('\uFEFF');
+        var root = XDocument.Parse(normalizedXml).Root
                    ?? throw new InvalidOperationException("config.xml has no root element.");
 
         string? extraValue(string name) => FindFirst(root, name)?.Value?.Trim();
@@ -72,7 +76,8 @@ public sealed class PerfectWorldRemoteConfig
                                 ?? string.Empty,
             PreReleaseStatus  = extraValue("PreReleaseStatus") ?? string.Empty,
             PreReleaseBranch  = extraValue("PreReleaseBranch") ?? string.Empty,
-            PreReleaseVersion = extraValue("PreReleaseVersion") ?? string.Empty
+            PreReleaseVersion = extraValue("PreReleaseVersion") ?? string.Empty,
+            RawXml            = normalizedXml
         };
     }
 

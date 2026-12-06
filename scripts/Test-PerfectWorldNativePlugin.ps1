@@ -17,14 +17,25 @@ $ErrorActionPreference = 'Stop'
 $resolvedDll = (Resolve-Path -LiteralPath $DllPath).Path
 Write-Host "[AbiSmoke] Probing native COM ABI for $Game at: $resolvedDll"
 
-$expectedProfile = if ($Game -eq 'NTE') { 'NevernessToEverness' } else { 'PersonaFiveThePhantomX' }
-$expectedPluginName = if ($Game -eq 'NTE') { 'Neverness To Everness Plugin' } else { 'Persona 5: The Phantom X Plugin' }
+$expectedProfiles = if ($Game -eq 'NTE') {
+    @('NevernessToEverness', 'NevernessToEvernessBilibili', 'NevernessToEvernessGlobal', 'NevernessToEvernessTaiwan')
+} else {
+    @('PersonaFiveThePhantomX')
+}
+$expectedZones = if ($Game -eq 'NTE') {
+    @('Mainland China', 'Bilibili', 'Global', 'TW/HK/MO')
+} else {
+    @('Mainland China')
+}
+$expectedPluginNameEn = if ($Game -eq 'NTE') { 'Neverness To Everness Plugin' } else { 'Persona 5: The Phantom X Plugin' }
 
 $csharp = @'
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 
 public static class PerfectWorldAbiProbe
 {
@@ -63,6 +74,9 @@ public static class PerfectWorldAbiProbe
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate int ComGetStringDelegate(IntPtr thisPtr, out IntPtr lpwstr);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int ComSetStringDelegate(IntPtr thisPtr, [MarshalAs(UnmanagedType.LPWStr)] string value);
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate int ComGetIntDelegate(IntPtr thisPtr, out int value);
@@ -106,6 +120,12 @@ public static class PerfectWorldAbiProbe
         return s;
     }
 
+    private static string UnescapeJsonUnicode(string raw)
+    {
+        return Regex.Replace(raw, @"\\u([0-9a-fA-F]{4})", m =>
+            ((char)int.Parse(m.Groups[1].Value, NumberStyles.HexNumber, CultureInfo.InvariantCulture)).ToString());
+    }
+
     private static IntPtr RequireExport(TryGetApiExportDelegate getter, string name)
     {
         IntPtr fnPtr;
@@ -115,11 +135,26 @@ public static class PerfectWorldAbiProbe
         return fnPtr;
     }
 
+    private static string ReadSettingsJson(IntPtr presetPtr, GetGameSettingsPageDelegate getSettingsFn)
+    {
+        var addRefFn = Marshal.GetDelegateForFunctionPointer<ComAddRefReleaseDelegate>(GetVTableSlot(presetPtr, 1));
+        addRefFn(presetPtr);
+        PluginDisposableMemoryMarshal pageJson;
+        int hr = getSettingsFn(presetPtr, out pageJson);
+        if (hr != 0 || pageJson.Handle == IntPtr.Zero || pageJson.Length <= 0)
+            throw new InvalidOperationException("GetGameSettingsPage failed: hr=0x" + hr.ToString("X8") + ", len=" + pageJson.Length);
+
+        byte[] jsonBytes = new byte[pageJson.Length];
+        Marshal.Copy(pageJson.Handle, jsonBytes, 0, pageJson.Length);
+        return UnescapeJsonUnicode(Encoding.UTF8.GetString(jsonBytes).TrimEnd('\0'));
+    }
+
     public static string Run(
         string dllPath,
         string game,
-        string expectedPluginName,
-        string expectedProfileName,
+        string expectedPluginNameEn,
+        string[] expectedProfiles,
+        string[] expectedZones,
         string expectedPluginVersion,
         string expectedStandardVersion)
     {
@@ -183,7 +218,7 @@ public static class PerfectWorldAbiProbe
         if (!firstCdnUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("Unexpected self-update CDN URL: " + firstCdnUrl);
 
-        // 4. Exercise IPlugin COM vtable: QueryInterface(IID_IPlugin) (required for both standard & MANUALCOM), then GetPluginName, GetPresetConfigCount, GetPresetConfig.
+        // 4. Exercise IPlugin COM vtable: QueryInterface(IID_IPlugin), GetPluginName, GetPresetConfigCount, GetPresetConfig, SetPluginLocaleId.
         var getPlugin = Marshal.GetDelegateForFunctionPointer<GetUnknownPointerDelegate>(RequireExport(tryGet, "GetPlugin"));
         IntPtr pluginRawPtr = getPlugin();
         if (pluginRawPtr == IntPtr.Zero)
@@ -196,69 +231,129 @@ public static class PerfectWorldAbiProbe
         if (hr != 0 || pluginPtr == IntPtr.Zero)
             throw new InvalidOperationException("IUnknown.QueryInterface(IID_IPlugin) failed HR=0x" + hr.ToString("X8"));
 
-        // IUnknown: 0=QI, 1=AddRef, 2=Release; IFree: 3=Free; IPlugin: 4=GetPluginName, 8=GetPresetConfigCount, 11=GetPresetConfig
+        // IUnknown: 0=QI, 1=AddRef, 2=Release; IFree: 3=Free;
+        // IPlugin: 4=GetPluginName, 8=GetPresetConfigCount, 11=GetPresetConfig, 14=SetPluginLocaleId
         var getNameFn = Marshal.GetDelegateForFunctionPointer<ComGetStringDelegate>(GetVTableSlot(pluginPtr, 4));
+        var setLocaleFn = Marshal.GetDelegateForFunctionPointer<ComSetStringDelegate>(GetVTableSlot(pluginPtr, 14));
+
         IntPtr pluginNamePtr;
         hr = getNameFn(pluginPtr, out pluginNamePtr);
         if (hr != 0) throw new InvalidOperationException("IPlugin.GetPluginName failed HR=0x" + hr.ToString("X8"));
         string pluginName = ReadAndFreeComString(pluginNamePtr);
-        if (pluginName != expectedPluginName)
-            throw new InvalidOperationException("IPlugin.GetPluginName mismatch: expected '" + expectedPluginName + "', got '" + pluginName + "'");
+        if (pluginName != expectedPluginNameEn)
+            throw new InvalidOperationException("IPlugin.GetPluginName mismatch (default en-us): expected '" + expectedPluginNameEn + "', got '" + pluginName + "'");
 
         var getCountFn = Marshal.GetDelegateForFunctionPointer<ComGetIntDelegate>(GetVTableSlot(pluginPtr, 8));
         int presetCount;
         hr = getCountFn(pluginPtr, out presetCount);
-        if (hr != 0 || presetCount <= 0)
-            throw new InvalidOperationException("IPlugin.GetPresetConfigCount failed: hr=0x" + hr.ToString("X8") + ", count=" + presetCount);
+        if (hr != 0 || presetCount != expectedProfiles.Length)
+            throw new InvalidOperationException("IPlugin.GetPresetConfigCount mismatch: hr=0x" + hr.ToString("X8") + ", expected " + expectedProfiles.Length + ", got " + presetCount);
 
         var getPresetFn = Marshal.GetDelegateForFunctionPointer<ComGetPresetConfigDelegate>(GetVTableSlot(pluginPtr, 11));
-        IntPtr presetRawPtr;
-        hr = getPresetFn(pluginPtr, 0, out presetRawPtr);
-        if (hr != 0 || presetRawPtr == IntPtr.Zero)
-            throw new InvalidOperationException("IPlugin.GetPresetConfig(0) failed: hr=0x" + hr.ToString("X8"));
-
-        Guid iidPreset = new Guid("436f6c6c-6170-7365-727f-000000000011");
-        IntPtr presetPtr;
-        var presetQiFn = Marshal.GetDelegateForFunctionPointer<ComQueryInterfaceDelegate>(GetVTableSlot(presetRawPtr, 0));
-        hr = presetQiFn(presetRawPtr, ref iidPreset, out presetPtr);
-        if (hr != 0 || presetPtr == IntPtr.Zero)
-            throw new InvalidOperationException("IUnknown.QueryInterface(IID_IPluginPresetConfig) failed: hr=0x" + hr.ToString("X8"));
-
-        // IInitializableTask: 3=Free, 4=InitAsync; IPluginPresetConfig: 5=comGet_GameName, 6=comGet_ProfileName
-        var getProfileFn = Marshal.GetDelegateForFunctionPointer<ComGetStringDelegate>(GetVTableSlot(presetPtr, 6));
-        IntPtr profileNamePtr;
-        hr = getProfileFn(presetPtr, out profileNamePtr);
-        if (hr != 0) throw new InvalidOperationException("IPluginPresetConfig.comGet_ProfileName failed: hr=0x" + hr.ToString("X8"));
-        string profileName = ReadAndFreeComString(profileNamePtr);
-        if (profileName != expectedProfileName)
-            throw new InvalidOperationException("ProfileName mismatch: expected '" + expectedProfileName + "', got '" + profileName + "'");
-
-        // 5. Exercise v0.1.6 GetGameSettingsPage export (AddRef first because SharedStatic frees the passed pointer on non-MANUALCOM).
-        var addRefFn = Marshal.GetDelegateForFunctionPointer<ComAddRefReleaseDelegate>(GetVTableSlot(presetPtr, 1));
-        addRefFn(presetPtr);
         var getSettingsFn = Marshal.GetDelegateForFunctionPointer<GetGameSettingsPageDelegate>(getSettingsPtr);
-        PluginDisposableMemoryMarshal pageJson;
-        hr = getSettingsFn(presetPtr, out pageJson);
-        if (hr != 0 || pageJson.Handle == IntPtr.Zero || pageJson.Length <= 0)
-            throw new InvalidOperationException("GetGameSettingsPage failed: hr=0x" + hr.ToString("X8") + ", len=" + pageJson.Length);
+        Guid iidPreset = new Guid("436f6c6c-6170-7365-727f-000000000011");
 
-        byte[] jsonBytes = new byte[pageJson.Length];
-        Marshal.Copy(pageJson.Handle, jsonBytes, 0, pageJson.Length);
-        string settingsJson = Encoding.UTF8.GetString(jsonBytes).TrimEnd('\0');
-        if (!settingsJson.Contains("launch.mode"))
-            throw new InvalidOperationException("Settings page JSON missing 'launch.mode': " + settingsJson);
-        if (game == "NTE" && (!settingsJson.Contains("media.dynamic_video_background") || !settingsJson.Contains("launch.graphics_api")))
-            throw new InvalidOperationException("NTE settings page JSON missing expected NTE keys: " + settingsJson);
+        int lastSettingsJsonLen = 0;
+        var verifiedProfiles = new List<string>();
+        IntPtr firstPresetPtr = IntPtr.Zero;
+        IntPtr firstPresetRawPtr = IntPtr.Zero;
 
-        // 6. Exercise CheckGameIntegrity null-argument safety (must return ExitInvalidArguments == 1).
+        for (int i = 0; i < presetCount; i++)
+        {
+            IntPtr presetRawPtr;
+            hr = getPresetFn(pluginPtr, i, out presetRawPtr);
+            if (hr != 0 || presetRawPtr == IntPtr.Zero)
+                throw new InvalidOperationException("IPlugin.GetPresetConfig(" + i + ") failed: hr=0x" + hr.ToString("X8"));
+
+            IntPtr presetPtr;
+            var presetQiFn = Marshal.GetDelegateForFunctionPointer<ComQueryInterfaceDelegate>(GetVTableSlot(presetRawPtr, 0));
+            hr = presetQiFn(presetRawPtr, ref iidPreset, out presetPtr);
+            if (hr != 0 || presetPtr == IntPtr.Zero)
+                throw new InvalidOperationException("IUnknown.QueryInterface(IID_IPluginPresetConfig)[" + i + "] failed: hr=0x" + hr.ToString("X8"));
+
+            // IInitializableTask: 3=Free, 4=InitAsync; IPluginPresetConfig: 5=GameName, 6=ProfileName, 7=ZoneDesc, 8=ZoneName, 9=ZoneFullName
+            var getProfileFn = Marshal.GetDelegateForFunctionPointer<ComGetStringDelegate>(GetVTableSlot(presetPtr, 6));
+            var getZoneFn = Marshal.GetDelegateForFunctionPointer<ComGetStringDelegate>(GetVTableSlot(presetPtr, 8));
+
+            IntPtr profileNamePtr;
+            hr = getProfileFn(presetPtr, out profileNamePtr);
+            if (hr != 0) throw new InvalidOperationException("comGet_ProfileName[" + i + "] failed: hr=0x" + hr.ToString("X8"));
+            string profileName = ReadAndFreeComString(profileNamePtr);
+            if (profileName != expectedProfiles[i])
+                throw new InvalidOperationException("ProfileName[" + i + "] mismatch: expected '" + expectedProfiles[i] + "', got '" + profileName + "'");
+
+            IntPtr zoneNamePtr;
+            hr = getZoneFn(presetPtr, out zoneNamePtr);
+            if (hr != 0) throw new InvalidOperationException("comGet_ZoneName[" + i + "] failed: hr=0x" + hr.ToString("X8"));
+            string zoneName = ReadAndFreeComString(zoneNamePtr);
+            if (zoneName != expectedZones[i])
+                throw new InvalidOperationException("ZoneName[" + i + "] mismatch: expected '" + expectedZones[i] + "', got '" + zoneName + "'");
+
+            verifiedProfiles.Add(profileName + "(" + zoneName + ")");
+
+            // 5. Verify GetGameSettingsPage exposes launch + overlay compositor keys on every preset.
+            string settingsJson = ReadSettingsJson(presetPtr, getSettingsFn);
+            lastSettingsJsonLen = settingsJson.Length;
+            if (!settingsJson.Contains("launch.mode") ||
+                !settingsJson.Contains("media.overlay_canvas_width") ||
+                !settingsJson.Contains("media.logo.opacity"))
+                throw new InvalidOperationException("Settings page JSON[" + i + "] missing required core keys.");
+
+            if (game == "NTE" && (!settingsJson.Contains("media.dynamic_video_background") ||
+                                  !settingsJson.Contains("media.slogan.opacity") ||
+                                  !settingsJson.Contains("launch.graphics_api")))
+                throw new InvalidOperationException("NTE settings page JSON[" + i + "] missing expected NTE keys.");
+
+            if (i == 0)
+            {
+                firstPresetPtr = presetPtr;
+                firstPresetRawPtr = presetRawPtr;
+            }
+            else
+            {
+                Marshal.Release(presetPtr);
+                Marshal.Release(presetRawPtr);
+            }
+        }
+
+        // 6. Exercise dynamic 5-language localization via IPlugin.SetPluginLocaleId.
+        var localeChecks = new[]
+        {
+            new[] { "zh-CN", "\u5916\u89c2\u4e0e\u80cc\u666f" },
+            new[] { "zh-TW", "\u5916\u89c0\u8207\u80cc\u666f" },
+            new[] { "ja-JP", "\u5916\u89b3\u3068\u80cc\u666f" },
+            new[] { "ko-KR", "\uc678\uad00 \ubc0f \ubc30\uacbd" },
+            new[] { "en-US", "Appearance & Background" }
+        };
+        foreach (string[] check in localeChecks)
+        {
+            hr = setLocaleFn(pluginPtr, check[0]);
+            if (hr != 0) throw new InvalidOperationException("SetPluginLocaleId(" + check[0] + ") failed HR=0x" + hr.ToString("X8"));
+
+            string localizedSettings = ReadSettingsJson(firstPresetPtr, getSettingsFn);
+            if (!localizedSettings.Contains(check[1]))
+                throw new InvalidOperationException("Localization mismatch for locale '" + check[0] + "': expected appearance title not found.");
+        }
+
+        // Verify localized GetPluginName switches dynamically to zh-CN and back to en-US.
+        hr = setLocaleFn(pluginPtr, "zh-CN");
+        if (hr != 0) throw new InvalidOperationException("SetPluginLocaleId(zh-CN) failed.");
+        hr = getNameFn(pluginPtr, out pluginNamePtr);
+        string zhName = ReadAndFreeComString(pluginNamePtr);
+        string expectedZhPrefix = game == "NTE" ? "\u300a\u5f02\u73af\u300b" : "\u300a\u5973\u795e\u5f02\u95fb\u5f55";
+        if (!zhName.StartsWith(expectedZhPrefix, StringComparison.Ordinal))
+            throw new InvalidOperationException("Localized zh-CN plugin name mismatch: got '" + zhName + "'");
+        setLocaleFn(pluginPtr, "en-US");
+
+        // 7. Exercise CheckGameIntegrity null-argument safety (must return ExitInvalidArguments == 1).
         var checkFn = Marshal.GetDelegateForFunctionPointer<IntegrityOperationDelegate>(checkIntegrityPtr);
         int integrityRc = checkFn(IntPtr.Zero, 0, IntPtr.Zero, 0);
         if (integrityRc != 1)
             throw new InvalidOperationException("CheckGameIntegrity(null) expected exit code 1, got " + integrityRc);
 
         // Clean up preset & plugin references.
-        Marshal.Release(presetPtr);
-        Marshal.Release(presetRawPtr);
+        Marshal.Release(firstPresetPtr);
+        Marshal.Release(firstPresetRawPtr);
         Marshal.Release(pluginPtr);
 
         var freePlugin = Marshal.GetDelegateForFunctionPointer<VoidCallbackDelegate>(RequireExport(tryGet, "FreePlugin"));
@@ -267,9 +362,10 @@ public static class PerfectWorldAbiProbe
         return "Std=" + stdVer.FormatFourPart()
              + " | Ver=" + plgVer.FormatFourPart()
              + " | Plugin='" + pluginName + "'"
-             + " | Profile='" + profileName + "'"
+             + " | Presets=[" + string.Join(", ", verifiedProfiles) + "]"
+             + " | Locales=5/5"
              + " | CdnCount=" + cdnCount
-             + " | SettingsJsonLen=" + settingsJson.Length
+             + " | SettingsJsonLen=" + lastSettingsJsonLen
              + " | IntegrityNullRc=" + integrityRc;
     }
 }
@@ -290,8 +386,9 @@ Add-Type -TypeDefinition $csharp -Language CSharp
 $summary = [PerfectWorldAbiProbe]::Run(
     $resolvedDll,
     $Game,
-    $expectedPluginName,
-    $expectedProfile,
+    $expectedPluginNameEn,
+    $expectedProfiles,
+    $expectedZones,
     $normExpectedPlg,
     $normExpectedStd
 )

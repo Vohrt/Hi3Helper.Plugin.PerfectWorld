@@ -585,7 +585,7 @@ public partial class PerfectWorldGameInstaller
                 bundle.Files, bundle.Paks, catalogXml, remote.ResVersion, installPath,
                 out int resCount, out string tag, out var voiceSections, out string clientXml);
             string configXml = PerfectWorldPatcherState.BuildLocalConfigXml(
-                Manager.EffectiveGameResBranch, remote, tag, resCount, voiceSections);
+                Manager.EffectiveGameResBranch, remote, tag, resCount, voiceSections, remote.RawXml);
 
             string stateDir = Path.Combine(installPath, config.LauncherRootDirName, "UserData", "Patcher", "PatcherSDK");
             Directory.CreateDirectory(stateDir);
@@ -596,11 +596,30 @@ public partial class PerfectWorldGameInstaller
             string resListPath = Path.Combine(stateDir, "ResList.xml");
             string clientPath = Path.Combine(tmpDir, "client.xml");
 
-            await File.WriteAllTextAsync(configPath, configXml, Utf8NoBom, token).ConfigureAwait(false);
-            byte[] resListEncoded = PatcherXml0.EncodeFromXml(resListXml, config.AppId);
-            await File.WriteAllBytesAsync(resListPath, resListEncoded, token).ConfigureAwait(false);
-            byte[] clientEncoded = PatcherXml0.EncodeFromXml(clientXml, config.AppId);
-            await File.WriteAllBytesAsync(clientPath, clientEncoded, token).ConfigureAwait(false);
+            byte[] newConfigBytes = Utf8NoBom.GetBytes(configXml);
+            byte[] newResListBytes = PatcherXml0.EncodeFromXml(resListXml, config.AppId);
+            byte[] newClientBytes = PatcherXml0.EncodeFromXml(clientXml, config.AppId);
+
+            byte[]? oldConfigBytes = TryReadFileBytes(configPath);
+            byte[]? oldResListBytes = TryReadFileBytes(resListPath);
+            byte[]? oldClientBytes = TryReadFileBytes(clientPath);
+
+            TryWriteStateBackup(config, oldConfigBytes, oldResListBytes, oldClientBytes);
+
+            try
+            {
+                await WriteAtomicBytesAsync(resListPath, newResListBytes, token).ConfigureAwait(false);
+                await WriteAtomicBytesAsync(clientPath, newClientBytes, token).ConfigureAwait(false);
+                await WriteAtomicBytesAsync(configPath, newConfigBytes, token).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Roll back any already-replaced state files so PatcherSDK is never left half-updated.
+                TryRestoreStateFile(resListPath, oldResListBytes);
+                TryRestoreStateFile(clientPath, oldClientBytes);
+                TryRestoreStateFile(configPath, oldConfigBytes);
+                throw;
+            }
 
             ForceDeleteFile(configPath + ".tmp");
             ForceDeleteFile(resListPath + ".tmp");
@@ -614,6 +633,95 @@ public partial class PerfectWorldGameInstaller
         {
             SharedStatic.InstanceLogger.LogWarning(
                 "[PerfectWorldInstaller] Failed to write pw_sdk patcher state: {Msg}", ex.Message);
+        }
+    }
+
+    private static byte[]? TryReadFileBytes(string path)
+    {
+        try
+        {
+            return File.Exists(path) ? File.ReadAllBytes(path) : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static async Task WriteAtomicBytesAsync(string targetPath, byte[] bytes, CancellationToken token)
+    {
+        string tempPath = $"{targetPath}.collapse-{Guid.NewGuid():N}.tmp";
+        try
+        {
+            await File.WriteAllBytesAsync(tempPath, bytes, token).ConfigureAwait(false);
+            File.Move(tempPath, targetPath, overwrite: true);
+        }
+        finally
+        {
+            ForceDeleteFile(tempPath);
+        }
+    }
+
+    private static void TryRestoreStateFile(string targetPath, byte[]? previousBytes)
+    {
+        if (previousBytes == null) return;
+        string tempPath = $"{targetPath}.rollback-{Guid.NewGuid():N}.tmp";
+        try
+        {
+            File.WriteAllBytes(tempPath, previousBytes);
+            File.Move(tempPath, targetPath, overwrite: true);
+        }
+        catch
+        {
+            // Best-effort rollback only.
+        }
+        finally
+        {
+            ForceDeleteFile(tempPath);
+        }
+    }
+
+    private static void TryWriteStateBackup(
+        PerfectWorldGameConfig config,
+        byte[]? oldConfigBytes,
+        byte[]? oldResListBytes,
+        byte[]? oldClientBytes)
+    {
+        if (oldConfigBytes == null && oldResListBytes == null && oldClientBytes == null)
+            return;
+
+        try
+        {
+            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (string.IsNullOrWhiteSpace(localAppData)) return;
+
+            string backupsRoot = Path.Combine(
+                localAppData, "CollapseLauncher", "Plugins", "PerfectWorld",
+                config.EffectiveProfileKey, "StateBackups");
+            string snapshotDir = Path.Combine(
+                backupsRoot, $"{DateTime.UtcNow:yyyyMMddHHmmss}_{Guid.NewGuid():N}"[..23]);
+            Directory.CreateDirectory(snapshotDir);
+
+            if (oldConfigBytes != null) File.WriteAllBytes(Path.Combine(snapshotDir, "config.xml"), oldConfigBytes);
+            if (oldResListBytes != null) File.WriteAllBytes(Path.Combine(snapshotDir, "ResList.xml"), oldResListBytes);
+            if (oldClientBytes != null) File.WriteAllBytes(Path.Combine(snapshotDir, "client.xml"), oldClientBytes);
+
+            // Keep at most the latest 5 backup snapshots per profile.
+            const int maxBackups = 5;
+            string[] dirs = Directory.GetDirectories(backupsRoot);
+            if (dirs.Length > maxBackups)
+            {
+                Array.Sort(dirs, StringComparer.Ordinal);
+                for (int i = 0; i < dirs.Length - maxBackups; i++)
+                {
+                    try { Directory.Delete(dirs[i], recursive: true); } catch { /* ignore */ }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            SharedStatic.InstanceLogger.LogDebug(
+                "[PerfectWorldInstaller] Could not write PatcherSDK state backup: {Msg}", ex.Message);
         }
     }
 }

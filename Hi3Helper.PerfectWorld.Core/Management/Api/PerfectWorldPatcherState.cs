@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
 using System.Xml.Linq;
@@ -36,6 +37,9 @@ public static class PerfectWorldPatcherState
     /// <summary>Vendor spelling of the installed-tag section element is the misspelled "BaseVerson"; kept as-is.</summary>
     private const string BaseVersonElement = "BaseVerson";
 
+    private static readonly byte[] RemoteContentAesKey = "20991231@patcher"u8.ToArray();
+    private static readonly byte[] RemoteContentAesIv  = "2099123123590000"u8.ToArray();
+
     /// <summary>
     ///     A voice/tag language recorded as installed in the forged state. One is emitted per language whose files
     ///     the plugin actually keeps on disk (the default) — reproducing the <c>&lt;Res section .../&gt;</c> row the
@@ -62,7 +66,7 @@ public static class PerfectWorldPatcherState
     ///     triggers a re-check.
     /// </summary>
     public static string BuildLocalConfigXml(string branch, PerfectWorldRemoteConfig remote, string tag, int resCount,
-        IReadOnlyList<InstalledVoiceSection> voiceSections)
+        IReadOnlyList<InstalledVoiceSection> voiceSections, string? rawRemoteConfigXml = null)
     {
         string resCountText = resCount.ToString(CultureInfo.InvariantCulture);
         string hash = Sha1Hex(remote.ResVersion)[..6];
@@ -119,8 +123,62 @@ public static class PerfectWorldPatcherState
         sb.Append("    </Extra>\n");
         AppendLeafElement(sb, 1, "Hash", hash);
         AppendLeafElement(sb, 1, "ResCount", resCountText);
+
+        string effectiveRawRemote = !string.IsNullOrWhiteSpace(rawRemoteConfigXml) ? rawRemoteConfigXml : remote.RawXml;
+        if (!string.IsNullOrWhiteSpace(effectiveRawRemote))
+        {
+            AppendLeafElement(sb, 1, "RemoteContent", EncodeRemoteContent(effectiveRawRemote));
+        }
+
         sb.Append("</config>\n");
         return sb.ToString();
+    }
+
+    /// <summary>
+    ///     Encodes the raw remote <c>config.xml</c> payload into the Base64 <c>&lt;RemoteContent&gt;</c> value
+    ///     expected by official <c>pw_sdk PatcherSDK</c>: UTF-8 → ZLib compress → AES-128-CBC (PKCS7) → Base64.
+    /// </summary>
+    public static string EncodeRemoteContent(string rawRemoteConfigXml)
+    {
+        byte[] plain = Encoding.UTF8.GetBytes(rawRemoteConfigXml);
+        byte[] compressed;
+        using (var ms = new MemoryStream())
+        {
+            using (var zlib = new ZLibStream(ms, CompressionLevel.Optimal, leaveOpen: true))
+            {
+                zlib.Write(plain, 0, plain.Length);
+            }
+
+            compressed = ms.ToArray();
+        }
+
+        using var aes = Aes.Create();
+        aes.Key     = RemoteContentAesKey;
+        aes.IV      = RemoteContentAesIv;
+        aes.Mode    = CipherMode.CBC;
+        aes.Padding = PaddingMode.PKCS7;
+        using ICryptoTransform encryptor = aes.CreateEncryptor();
+        byte[] cipher = encryptor.TransformFinalBlock(compressed, 0, compressed.Length);
+        return Convert.ToBase64String(cipher);
+    }
+
+    /// <summary>Decodes a Base64 <c>&lt;RemoteContent&gt;</c> payload back to the UTF-8 remote <c>config.xml</c> string.</summary>
+    public static string DecodeRemoteContent(string base64RemoteContent)
+    {
+        byte[] cipher = Convert.FromBase64String(base64RemoteContent.Trim());
+        using var aes = Aes.Create();
+        aes.Key     = RemoteContentAesKey;
+        aes.IV      = RemoteContentAesIv;
+        aes.Mode    = CipherMode.CBC;
+        aes.Padding = PaddingMode.PKCS7;
+        using ICryptoTransform decryptor = aes.CreateDecryptor();
+        byte[] compressed = decryptor.TransformFinalBlock(cipher, 0, cipher.Length);
+
+        using var input = new MemoryStream(compressed, writable: false);
+        using var zlib = new ZLibStream(input, CompressionMode.Decompress);
+        using var output = new MemoryStream();
+        zlib.CopyTo(output);
+        return Encoding.UTF8.GetString(output.ToArray());
     }
 
     /// <summary>

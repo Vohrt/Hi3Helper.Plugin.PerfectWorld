@@ -41,8 +41,7 @@ public static class PerfectWorldGameIntegrity
             return RunCheckAsync(config, installPath, reportPath, CancellationToken.None)
                 .GetAwaiter().GetResult();
         }
-        catch (IOException ex) when (ex.Message.Contains("already active", StringComparison.OrdinalIgnoreCase) ||
-                                     ex.Message.Contains("currently running", StringComparison.OrdinalIgnoreCase))
+        catch (PerfectWorldBusyException ex)
         {
             SharedStatic.InstanceLogger?.LogWarning("[PerfectWorldIntegrity] Busy/running: {Msg}", ex.Message);
             return ExitBusyOrRunning;
@@ -73,8 +72,7 @@ public static class PerfectWorldGameIntegrity
             return RunRepairAsync(config, installPath, reportPath, CancellationToken.None)
                 .GetAwaiter().GetResult();
         }
-        catch (IOException ex) when (ex.Message.Contains("already active", StringComparison.OrdinalIgnoreCase) ||
-                                     ex.Message.Contains("currently running", StringComparison.OrdinalIgnoreCase))
+        catch (PerfectWorldBusyException ex)
         {
             SharedStatic.InstanceLogger?.LogWarning("[PerfectWorldIntegrity] Busy/running: {Msg}", ex.Message);
             return ExitBusyOrRunning;

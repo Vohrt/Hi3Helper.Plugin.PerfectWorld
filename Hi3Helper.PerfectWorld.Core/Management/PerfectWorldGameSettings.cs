@@ -1,27 +1,37 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Hi3Helper.Plugin.Core;
 using Hi3Helper.Plugin.Core.UI.Settings;
+using Hi3Helper.PerfectWorld.Core.Localization;
 using Microsoft.Extensions.Logging;
 
 namespace Hi3Helper.PerfectWorld.Core.Management;
 
 /// <summary>
-///     NativeAOT-safe, per-game persistent settings store and declarative <see cref="GameSettingsPage"/> provider
-///     shared by all Perfect World <c>pw_sdk</c> titles (NTE, P5X, …).
+///     NativeAOT-safe, localized, per-game/per-region persistent settings store and declarative
+///     <see cref="GameSettingsPage"/> provider shared by all Perfect World <c>pw_sdk</c> titles.
 /// </summary>
 public sealed class PerfectWorldGameSettingsStore
 {
     public const string KeyDynamicVideoBackground = "media.dynamic_video_background";
     public const string KeyLogoOverlayEnabled     = "media.logo_overlay_enabled";
+    public const string KeyOverlayCanvasWidth     = "media.overlay_canvas_width";
+    public const string KeyOverlayCanvasHeight    = "media.overlay_canvas_height";
+
+    public const string KeySloganPrefix           = "media.slogan.";
+    public const string KeyLogoPrefix             = "media.logo.";
+
     public const string KeyLaunchMode             = "launch.mode";
     public const string KeyGraphicsApi            = "launch.graphics_api";
     public const string KeyVoicePrefix            = "voice.";
+
+    public const string BuiltInSourceToken        = "builtin";
 
     public const string LaunchModeAutoClick = "auto_click";
     public const string LaunchModeAutoplay  = "autoplay";
@@ -45,9 +55,7 @@ public sealed class PerfectWorldGameSettingsStore
     private PerfectWorldGameSettingsStore(PerfectWorldGameConfig config)
     {
         _config = config;
-        string profileKey = string.IsNullOrWhiteSpace(config.SettingsProfileKey)
-            ? config.AppId
-            : config.SettingsProfileKey.Trim();
+        string profileKey = config.EffectiveProfileKey;
         string baseDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "CollapseLauncher", "Plugins", "PerfectWorld", profileKey);
@@ -55,16 +63,9 @@ public sealed class PerfectWorldGameSettingsStore
         _committed = LoadFromDiskUnsafe(out _lastWriteUtcTicks);
     }
 
-    /// <summary>Gets the shared settings store for the supplied <paramref name="config"/>.</summary>
     public static PerfectWorldGameSettingsStore GetFor(PerfectWorldGameConfig config)
-    {
-        string profileKey = string.IsNullOrWhiteSpace(config.SettingsProfileKey)
-            ? config.AppId
-            : config.SettingsProfileKey.Trim();
-        return Stores.GetOrAdd(profileKey, _ => new PerfectWorldGameSettingsStore(config));
-    }
+        => Stores.GetOrAdd(config.EffectiveProfileKey, _ => new PerfectWorldGameSettingsStore(config));
 
-    /// <summary>Returns a thread-safe snapshot of the current committed settings (auto-reloading if edited on disk).</summary>
     public PerfectWorldSettingsSnapshot GetSnapshot()
     {
         lock (_sync)
@@ -74,107 +75,147 @@ public sealed class PerfectWorldGameSettingsStore
         }
     }
 
-    /// <summary>Builds the declarative Collapse <see cref="GameSettingsPage"/> tailored to this game's capabilities.</summary>
+    /// <summary>Builds the localized Collapse <see cref="GameSettingsPage"/> tailored to this game/region.</summary>
     public GameSettingsPage BuildSettingsPage()
     {
         lock (_sync)
         {
             ReloadIfChangedOnDiskUnsafe();
             PerfectWorldSettingsModel view = _staged ?? _committed;
+            string L(string key) => PerfectWorldLocalization.Get(key);
 
-            var sections = new List<GameSettingsSection>(3);
+            var sections = new List<GameSettingsSection>(5);
 
-            // Section 1: Background & visual appearance (only entries supported by this game).
-            var mediaEntries = new List<GameSettingEntry>(2);
-            if (string.IsNullOrEmpty(_config.LocalBackgroundResPackRelativePath))
-            {
-                mediaEntries.Add(GameSettingEntry.Toggle(
-                    KeyDynamicVideoBackground,
-                    "动态视频背景",
-                    view.DynamicVideoBackground,
-                    "开启后优先展示启动器动态视频背景；关闭后默认显示静态背景图（切换后重新进入游戏页面生效）。"));
-            }
-
-            if (!string.IsNullOrEmpty(_config.LogoOverlayRccPath))
-            {
-                mediaEntries.Add(GameSettingEntry.Toggle(
-                    KeyLogoOverlayEnabled,
-                    "显示版本标语 / Logo 装饰层",
-                    view.LogoOverlayEnabled,
-                    "在主页背景上叠加官方启动器当前版本的标语 / Logo 透明图（切换后重新进入游戏页面生效）。"));
-            }
-
-            if (mediaEntries.Count > 0)
-            {
-                sections.Add(new GameSettingsSection("外观与背景", mediaEntries)
-                {
-                    Description = "控制主页背景视频与官方版本标语叠加层的展示方式。"
-                });
-            }
-
-            // Section 2: Launch behaviour & graphics API.
+            // Section 1: Launch behaviour & graphics API (primary controls first).
             var launchEntries = new List<GameSettingEntry>(2)
             {
                 GameSettingEntry.Choice(
                     KeyLaunchMode,
-                    "启动方式",
+                    L("Settings.LaunchModeTitle"),
                     NormalizeLaunchMode(view.LaunchMode),
                     [
-                        new GameSettingChoice(LaunchModeAutoClick, "自动点击「开始游戏」（推荐）"),
-                        new GameSettingChoice(LaunchModeAutoplay, "使用 /autoplay 快速直启（跳过启动器内检查）"),
-                        new GameSettingChoice(LaunchModeManual, "仅打开官方启动器（手动点击启动）")
+                        new GameSettingChoice(LaunchModeAutoClick, L("Settings.LaunchModeAutoClick")),
+                        new GameSettingChoice(LaunchModeAutoplay, L("Settings.LaunchModeAutoplay")),
+                        new GameSettingChoice(LaunchModeManual, L("Settings.LaunchModeManual"))
                     ],
-                    "「自动点击」在管理员权限下模拟点击官方启动器按钮，可保留语音对账与完整检查；权限不足时自动回退至 /autoplay。")
+                    L("Settings.LaunchModeDesc"))
             };
 
             if (_config.SupportsGraphicsApiSetting)
             {
                 launchEntries.Add(GameSettingEntry.Choice(
                     KeyGraphicsApi,
-                    "图形 API",
+                    L("Settings.GraphicsApiTitle"),
                     NormalizeGraphicsApi(view.GraphicsApi),
                     [
-                        new GameSettingChoice(GraphicsApiDefault, "游戏默认"),
+                        new GameSettingChoice(GraphicsApiDefault, L("Settings.GraphicsApiDefault")),
                         new GameSettingChoice(GraphicsApiDx11, "DirectX 11 (-dx11)"),
                         new GameSettingChoice(GraphicsApiDx12, "DirectX 12 (-dx12)")
                     ],
-                    "选择客户端启动时附加的 DirectX 渲染参数；若填写了自定义启动参数则优先尊重自定义参数。"));
+                    L("Settings.GraphicsApiDesc")));
             }
 
-            sections.Add(new GameSettingsSection("启动与运行", launchEntries)
+            sections.Add(new GameSettingsSection(L("Settings.LaunchSection"), launchEntries)
             {
-                Description = "自定义官方启动器驱动模式与客户端渲染参数。"
+                Description = L("Settings.LaunchDesc")
             });
 
-            // Section 3: On-demand voice pack preferences (e.g. NTE CN/JP/EN/KR).
+            // Section 2: Appearance & Background master controls.
+            var mediaEntries = new List<GameSettingEntry>(4);
+            if (string.IsNullOrEmpty(_config.LocalBackgroundResPackRelativePath))
+            {
+                mediaEntries.Add(GameSettingEntry.Toggle(
+                    KeyDynamicVideoBackground,
+                    L("Settings.DynamicVideoTitle"),
+                    view.DynamicVideoBackground,
+                    L("Settings.DynamicVideoDesc")));
+            }
+
+            mediaEntries.Add(GameSettingEntry.Toggle(
+                KeyLogoOverlayEnabled,
+                L("Settings.OverlayEnabledTitle"),
+                view.LogoOverlayEnabled,
+                L("Settings.OverlayEnabledDesc")));
+            mediaEntries.Add(GameSettingEntry.Number(
+                KeyOverlayCanvasWidth,
+                L("Settings.CanvasWidthTitle"),
+                view.OverlayCanvasWidth, 64, 4096, 1));
+            mediaEntries.Add(GameSettingEntry.Number(
+                KeyOverlayCanvasHeight,
+                L("Settings.CanvasHeightTitle"),
+                view.OverlayCanvasHeight, 64, 4096, 1));
+
+            sections.Add(new GameSettingsSection(L("Settings.AppearanceSection"), mediaEntries)
+            {
+                Description = L("Settings.AppearanceDesc")
+            });
+
+            // Section 3: Version Slogan overlay layer (for titles shipping a built-in slogan in qres, e.g. NTE).
+            if (_config.HasBuiltInLogoOverlay)
+            {
+                sections.Add(BuildOverlayLayerSection(
+                    L("Settings.SloganSection"),
+                    L("Settings.SloganSectionDesc"),
+                    KeySloganPrefix,
+                    view.Slogan));
+            }
+
+            // Section 4: Optional custom Logo overlay layer (available for both NTE and P5X).
+            sections.Add(BuildOverlayLayerSection(
+                L("Settings.LogoSection"),
+                L("Settings.LogoSectionDesc"),
+                KeyLogoPrefix,
+                view.Logo));
+
+            // Section 5: On-demand voice pack preferences (e.g. NTE CN/JP/EN/KR).
             if (_config.AvailableVoicePacks.Length > 0)
             {
                 var voiceEntries = new List<GameSettingEntry>(_config.AvailableVoicePacks.Length);
                 var selected = new HashSet<string>(view.KeepVoiceTags, StringComparer.OrdinalIgnoreCase);
 
-                foreach ((string tag, string displayName) in _config.AvailableVoicePacks)
+                foreach ((string tag, string fallbackName) in _config.AvailableVoicePacks)
                 {
+                    string displayName = PerfectWorldLocalization.GetVoiceDisplayName(tag, fallbackName);
                     voiceEntries.Add(GameSettingEntry.Toggle(
                         KeyVoicePrefix + tag,
-                        $"预装 / 强制同步：{displayName}",
+                        PerfectWorldLocalization.Format("Settings.VoiceEntryTitleFmt", displayName),
                         selected.Contains(tag),
-                        $"开启后在安装和更新时强制下载并维护 {tag} 语音包；关闭时全新安装不预装，但磁盘上已有的该语音包在更新时仍会自动保留并同步更新。"));
+                        PerfectWorldLocalization.Format("Settings.VoiceEntryDescFmt", tag)));
                 }
 
-                sections.Add(new GameSettingsSection("语音包管理", voiceEntries)
+                sections.Add(new GameSettingsSection(L("Settings.VoiceSection"), voiceEntries)
                 {
-                    Description = "控制安装/更新阶段是否主动拉取可选语音包。"
+                    Description = L("Settings.VoiceDesc")
                 });
             }
 
             return new GameSettingsPage(sections)
             {
-                Title = "Perfect World 插件设置"
+                Title = L("Settings.PageTitle")
             };
         }
     }
 
-    /// <summary>Updates a single setting value in the staged edit buffer (persisted on <see cref="Apply"/>).</summary>
+    private static GameSettingsSection BuildOverlayLayerSection(string title, string description,
+        string keyPrefix, PerfectWorldOverlayLayerModel layer)
+    {
+        string L(string key) => PerfectWorldLocalization.Get(key);
+        return new GameSettingsSection(title,
+        [
+            GameSettingEntry.Toggle(keyPrefix + "enabled", L("Settings.ElementEnabled"), layer.Enabled),
+            GameSettingEntry.Text(keyPrefix + "source", L("Settings.ElementSource"), layer.Source,
+                L("Settings.ElementSourceDesc"), placeholder: BuiltInSourceToken),
+            GameSettingEntry.Number(keyPrefix + "x", L("Settings.ElementX"), layer.X, -4096, 4096, 1),
+            GameSettingEntry.Number(keyPrefix + "y", L("Settings.ElementY"), layer.Y, -4096, 4096, 1),
+            GameSettingEntry.Number(keyPrefix + "width", L("Settings.ElementWidth"), layer.Width, 1, 4096, 1),
+            GameSettingEntry.Number(keyPrefix + "height", L("Settings.ElementHeight"), layer.Height, 1, 4096, 1),
+            GameSettingEntry.Slider(keyPrefix + "opacity", L("Settings.ElementOpacity"), layer.Opacity, 0, 1, 0.05)
+        ])
+        {
+            Description = description
+        };
+    }
+
     public void SetValue(string key, string value)
     {
         if (string.IsNullOrWhiteSpace(key)) return;
@@ -186,15 +227,39 @@ public sealed class PerfectWorldGameSettingsStore
 
             if (key.Equals(KeyDynamicVideoBackground, StringComparison.OrdinalIgnoreCase))
             {
-                if (TryParseBool(value, out bool flag))
-                    _staged.DynamicVideoBackground = flag;
+                if (TryParseBool(value, out bool flag)) _staged.DynamicVideoBackground = flag;
                 return;
             }
 
             if (key.Equals(KeyLogoOverlayEnabled, StringComparison.OrdinalIgnoreCase))
             {
-                if (TryParseBool(value, out bool flag))
-                    _staged.LogoOverlayEnabled = flag;
+                if (TryParseBool(value, out bool flag)) _staged.LogoOverlayEnabled = flag;
+                return;
+            }
+
+            if (key.Equals(KeyOverlayCanvasWidth, StringComparison.OrdinalIgnoreCase))
+            {
+                if (TryParseDouble(value, out double v))
+                    _staged.OverlayCanvasWidth = Math.Clamp((int)Math.Round(v), 64, 4096);
+                return;
+            }
+
+            if (key.Equals(KeyOverlayCanvasHeight, StringComparison.OrdinalIgnoreCase))
+            {
+                if (TryParseDouble(value, out double v))
+                    _staged.OverlayCanvasHeight = Math.Clamp((int)Math.Round(v), 64, 4096);
+                return;
+            }
+
+            if (key.StartsWith(KeySloganPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                ApplyOverlayLayerValue(_staged.Slogan, key[KeySloganPrefix.Length..], value);
+                return;
+            }
+
+            if (key.StartsWith(KeyLogoPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                ApplyOverlayLayerValue(_staged.Logo, key[KeyLogoPrefix.Length..], value);
                 return;
             }
 
@@ -226,7 +291,38 @@ public sealed class PerfectWorldGameSettingsStore
         }
     }
 
-    /// <summary>Atomically persists staged edits to disk and makes them immediately active.</summary>
+    private static void ApplyOverlayLayerValue(PerfectWorldOverlayLayerModel layer, string field, string value)
+    {
+        if (field.Equals("enabled", StringComparison.OrdinalIgnoreCase))
+        {
+            if (TryParseBool(value, out bool flag)) layer.Enabled = flag;
+        }
+        else if (field.Equals("source", StringComparison.OrdinalIgnoreCase))
+        {
+            layer.Source = (value ?? string.Empty).Trim();
+        }
+        else if (field.Equals("x", StringComparison.OrdinalIgnoreCase))
+        {
+            if (TryParseDouble(value, out double v)) layer.X = Math.Clamp(v, -4096, 4096);
+        }
+        else if (field.Equals("y", StringComparison.OrdinalIgnoreCase))
+        {
+            if (TryParseDouble(value, out double v)) layer.Y = Math.Clamp(v, -4096, 4096);
+        }
+        else if (field.Equals("width", StringComparison.OrdinalIgnoreCase))
+        {
+            if (TryParseDouble(value, out double v)) layer.Width = Math.Clamp(v, 1, 4096);
+        }
+        else if (field.Equals("height", StringComparison.OrdinalIgnoreCase))
+        {
+            if (TryParseDouble(value, out double v)) layer.Height = Math.Clamp(v, 1, 4096);
+        }
+        else if (field.Equals("opacity", StringComparison.OrdinalIgnoreCase))
+        {
+            if (TryParseDouble(value, out double v)) layer.Opacity = Math.Clamp(v, 0, 1);
+        }
+    }
+
     public void Apply()
     {
         lock (_sync)
@@ -241,10 +337,6 @@ public sealed class PerfectWorldGameSettingsStore
         }
     }
 
-    /// <summary>
-    ///     Applies the chosen <paramref name="graphicsApi"/> flag (<c>-dx11</c> or <c>-dx12</c>) to an argument
-    ///     string, stripping conflicting DirectX flags first.
-    /// </summary>
     public static string? ApplyGraphicsApiArguments(string? existingArgs, string graphicsApi)
     {
         string normalized = NormalizeGraphicsApi(graphicsApi);
@@ -296,18 +388,16 @@ public sealed class PerfectWorldGameSettingsStore
         try
         {
             if (!File.Exists(_settingsFilePath))
-                return new PerfectWorldSettingsModel();
+                return PerfectWorldSettingsModel.CreateDefault();
 
             lastWriteTicks = File.GetLastWriteTimeUtc(_settingsFilePath).Ticks;
             string json = File.ReadAllText(_settingsFilePath);
             PerfectWorldSettingsModel? parsed = JsonSerializer.Deserialize(
                 json, PerfectWorldSettingsJsonContext.Default.PerfectWorldSettingsModel);
             if (parsed == null)
-                return new PerfectWorldSettingsModel();
+                return PerfectWorldSettingsModel.CreateDefault();
 
-            parsed.LaunchMode = NormalizeLaunchMode(parsed.LaunchMode);
-            parsed.GraphicsApi = NormalizeGraphicsApi(parsed.GraphicsApi);
-            parsed.KeepVoiceTags ??= [];
+            parsed.Normalize();
             return parsed;
         }
         catch (Exception ex)
@@ -315,7 +405,7 @@ public sealed class PerfectWorldGameSettingsStore
             SharedStatic.InstanceLogger?.LogWarning(
                 "[PerfectWorldSettings] Failed to read settings '{Path}', using defaults: {Msg}",
                 _settingsFilePath, ex.Message);
-            return new PerfectWorldSettingsModel();
+            return PerfectWorldSettingsModel.CreateDefault();
         }
     }
 
@@ -335,7 +425,7 @@ public sealed class PerfectWorldGameSettingsStore
         lastWriteTicks = File.GetLastWriteTimeUtc(_settingsFilePath).Ticks;
     }
 
-    private static string NormalizeLaunchMode(string? value)
+    internal static string NormalizeLaunchMode(string? value)
     {
         if (string.Equals(value, LaunchModeAutoplay, StringComparison.OrdinalIgnoreCase))
             return LaunchModeAutoplay;
@@ -344,7 +434,7 @@ public sealed class PerfectWorldGameSettingsStore
         return LaunchModeAutoClick;
     }
 
-    private static string NormalizeGraphicsApi(string? value)
+    internal static string NormalizeGraphicsApi(string? value)
     {
         if (string.Equals(value, GraphicsApiDx11, StringComparison.OrdinalIgnoreCase))
             return GraphicsApiDx11;
@@ -361,28 +451,131 @@ public sealed class PerfectWorldGameSettingsStore
         result = false;
         return false;
     }
+
+    private static bool TryParseDouble(string? value, out double result)
+    {
+        if (double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out result) &&
+            double.IsFinite(result))
+            return true;
+        result = 0;
+        return false;
+    }
 }
+
+/// <summary>Immutable snapshot of one overlay layer's layout and source settings.</summary>
+public sealed record PerfectWorldOverlayLayerSnapshot(
+    bool Enabled,
+    string Source,
+    double X,
+    double Y,
+    double Width,
+    double Height,
+    double Opacity);
 
 /// <summary>Immutable snapshot of persisted per-game Perfect World plugin settings.</summary>
 public sealed record PerfectWorldSettingsSnapshot(
     bool DynamicVideoBackground,
     bool LogoOverlayEnabled,
+    int OverlayCanvasWidth,
+    int OverlayCanvasHeight,
+    PerfectWorldOverlayLayerSnapshot Slogan,
+    PerfectWorldOverlayLayerSnapshot Logo,
     string LaunchMode,
     string GraphicsApi,
     IReadOnlyList<string> KeepVoiceTags);
+
+internal sealed class PerfectWorldOverlayLayerModel
+{
+    public bool Enabled { get; set; }
+    public string Source { get; set; } = string.Empty;
+    public double X { get; set; }
+    public double Y { get; set; }
+    public double Width { get; set; } = 400;
+    public double Height { get; set; } = 120;
+    public double Opacity { get; set; } = 1.0;
+
+    public PerfectWorldOverlayLayerModel Clone() => new()
+    {
+        Enabled = Enabled,
+        Source  = Source,
+        X       = X,
+        Y       = Y,
+        Width   = Width,
+        Height  = Height,
+        Opacity = Opacity
+    };
+
+    public void Normalize()
+    {
+        Source ??= string.Empty;
+        X       = double.IsFinite(X) ? Math.Clamp(X, -4096, 4096) : 0;
+        Y       = double.IsFinite(Y) ? Math.Clamp(Y, -4096, 4096) : 0;
+        Width   = double.IsFinite(Width) ? Math.Clamp(Width, 1, 4096) : 400;
+        Height  = double.IsFinite(Height) ? Math.Clamp(Height, 1, 4096) : 120;
+        Opacity = double.IsFinite(Opacity) ? Math.Clamp(Opacity, 0, 1) : 1.0;
+    }
+
+    public PerfectWorldOverlayLayerSnapshot ToSnapshot() =>
+        new(Enabled, Source, X, Y, Width, Height, Opacity);
+}
 
 internal sealed class PerfectWorldSettingsModel
 {
     public bool DynamicVideoBackground { get; set; } = true;
     public bool LogoOverlayEnabled { get; set; } = true;
+    public int OverlayCanvasWidth { get; set; } = 1920;
+    public int OverlayCanvasHeight { get; set; } = 1080;
+    public PerfectWorldOverlayLayerModel Slogan { get; set; } = CreateDefaultSlogan();
+    public PerfectWorldOverlayLayerModel Logo { get; set; } = CreateDefaultLogo();
     public string LaunchMode { get; set; } = PerfectWorldGameSettingsStore.LaunchModeAutoClick;
     public string GraphicsApi { get; set; } = PerfectWorldGameSettingsStore.GraphicsApiDefault;
     public List<string> KeepVoiceTags { get; set; } = [];
+
+    public static PerfectWorldOverlayLayerModel CreateDefaultSlogan() => new()
+    {
+        Enabled = true,
+        Source  = PerfectWorldGameSettingsStore.BuiltInSourceToken,
+        X       = 160,
+        Y       = 385,
+        Width   = 438,
+        Height  = 126,
+        Opacity = 1.0
+    };
+
+    public static PerfectWorldOverlayLayerModel CreateDefaultLogo() => new()
+    {
+        Enabled = false,
+        Source  = string.Empty,
+        X       = 160,
+        Y       = 100,
+        Width   = 240,
+        Height  = 100,
+        Opacity = 1.0
+    };
+
+    public static PerfectWorldSettingsModel CreateDefault() => new();
+
+    public void Normalize()
+    {
+        OverlayCanvasWidth  = Math.Clamp(OverlayCanvasWidth <= 0 ? 1920 : OverlayCanvasWidth, 64, 4096);
+        OverlayCanvasHeight = Math.Clamp(OverlayCanvasHeight <= 0 ? 1080 : OverlayCanvasHeight, 64, 4096);
+        Slogan ??= CreateDefaultSlogan();
+        Logo   ??= CreateDefaultLogo();
+        Slogan.Normalize();
+        Logo.Normalize();
+        LaunchMode = PerfectWorldGameSettingsStore.NormalizeLaunchMode(LaunchMode);
+        GraphicsApi = PerfectWorldGameSettingsStore.NormalizeGraphicsApi(GraphicsApi);
+        KeepVoiceTags ??= [];
+    }
 
     public PerfectWorldSettingsModel Clone() => new()
     {
         DynamicVideoBackground = DynamicVideoBackground,
         LogoOverlayEnabled     = LogoOverlayEnabled,
+        OverlayCanvasWidth     = OverlayCanvasWidth,
+        OverlayCanvasHeight    = OverlayCanvasHeight,
+        Slogan                 = Slogan.Clone(),
+        Logo                   = Logo.Clone(),
         LaunchMode             = LaunchMode,
         GraphicsApi            = GraphicsApi,
         KeepVoiceTags          = [.. KeepVoiceTags]
@@ -391,6 +584,10 @@ internal sealed class PerfectWorldSettingsModel
     public PerfectWorldSettingsSnapshot ToSnapshot() => new(
         DynamicVideoBackground,
         LogoOverlayEnabled,
+        OverlayCanvasWidth,
+        OverlayCanvasHeight,
+        Slogan.ToSnapshot(),
+        Logo.ToSnapshot(),
         LaunchMode,
         GraphicsApi,
         KeepVoiceTags.ToArray());

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
 using System.Net;
 using System.Net.Http;
 using System.Runtime.InteropServices.Marshalling;
@@ -84,12 +85,34 @@ public partial class PerfectWorldLauncherApiNews : LauncherApiNewsBase
 
     protected override async Task<int> InitAsync(CancellationToken token)
     {
+        string newsPageUrl = _config.NewsPageUrlResolver?.Invoke(SharedStatic.PluginLocaleCode)
+                             ?? _config.NewsPageUrl;
+        string? detectedCarouselKey = null;
+
+        if (_config.Layout == PerfectWorldNewsLayout.IwplayTaiwan)
+        {
+            await InitTaiwanAsync(newsPageUrl, token).ConfigureAwait(false);
+            SharedStatic.InstanceLogger.LogInformation(
+                "[PerfectWorldNews] Parsed (IwplayTaiwan) News={News}, Carousel={Carousel}, Social={Social}",
+                _newsItems.Count, _carouselItems.Count, _socialItems.Count);
+            return 0;
+        }
+
         // News + social media come from a single HTML page.
         try
         {
-            string html = await ApiResponseHttpClient.GetStringAsync(_config.NewsPageUrl, token).ConfigureAwait(false);
+            string html = await ApiResponseHttpClient.GetStringAsync(newsPageUrl, token).ConfigureAwait(false);
             _newsItems   = ParseNews(html);
             _socialItems = ParseSocial(html);
+
+            if (_config.DetectBannerCarouselKeyFromHtml)
+            {
+                Match keyMatch = SetNewsBannerKeyRegex().Match(html);
+                if (keyMatch.Success)
+                {
+                    detectedCarouselKey = keyMatch.Groups[1].Value;
+                }
+            }
         }
         catch (OperationCanceledException)
         {
@@ -97,7 +120,8 @@ public partial class PerfectWorldLauncherApiNews : LauncherApiNewsBase
         }
         catch (Exception ex)
         {
-            SharedStatic.InstanceLogger.LogWarning("[PerfectWorldNews] Failed to fetch/parse news page: {Msg}", ex.Message);
+            SharedStatic.InstanceLogger.LogWarning("[PerfectWorldNews] Failed to fetch/parse news page '{Url}': {Msg}",
+                newsPageUrl, ex.Message);
         }
 
         // Carousel banners come from a companion JS document.
@@ -106,7 +130,15 @@ public partial class PerfectWorldLauncherApiNews : LauncherApiNewsBase
             try
             {
                 string js = await ApiResponseHttpClient.GetStringAsync(_config.BannerJsUrl, token).ConfigureAwait(false);
-                _carouselItems = ParseCarousel(js);
+                List<CarouselItem> parsed = !string.IsNullOrEmpty(detectedCarouselKey)
+                    ? ParseCarousel(js, detectedCarouselKey)
+                    : [];
+                if (parsed.Count == 0 && !string.Equals(detectedCarouselKey, _config.BannerJsCarouselKey, StringComparison.Ordinal))
+                {
+                    parsed = ParseCarousel(js, _config.BannerJsCarouselKey);
+                }
+
+                _carouselItems = parsed;
             }
             catch (OperationCanceledException)
             {
@@ -122,6 +154,77 @@ public partial class PerfectWorldLauncherApiNews : LauncherApiNewsBase
             "[PerfectWorldNews] Parsed News={News}, Carousel={Carousel}, Social={Social}",
             _newsItems.Count, _carouselItems.Count, _socialItems.Count);
         return 0;
+    }
+
+    private async Task InitTaiwanAsync(string launcherPageUrl, CancellationToken token)
+    {
+        if (!string.IsNullOrEmpty(_config.TaiwanCarouselHtmlUrl))
+        {
+            try
+            {
+                string bannerHtml = await ApiResponseHttpClient.GetStringAsync(_config.TaiwanCarouselHtmlUrl, token)
+                    .ConfigureAwait(false);
+                _carouselItems = ParseTaiwanCarousel(bannerHtml, DateTimeOffset.UtcNow);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                SharedStatic.InstanceLogger.LogWarning("[PerfectWorldNews] Failed to fetch/parse Taiwan banner HTML: {Msg}",
+                    ex.Message);
+            }
+        }
+
+        if (_config.TaiwanNewsFragmentUrls is { Length: > 0 } fragmentUrls)
+        {
+            var allNews = new List<NewsItem>();
+            LauncherNewsEntryType[] types =
+                [LauncherNewsEntryType.Info, LauncherNewsEntryType.Notice, LauncherNewsEntryType.Event];
+
+            for (int i = 0; i < fragmentUrls.Length; i++)
+            {
+                string url = fragmentUrls[i];
+                if (string.IsNullOrWhiteSpace(url)) continue;
+
+                LauncherNewsEntryType type = i < types.Length ? types[i] : LauncherNewsEntryType.Event;
+                try
+                {
+                    string fragmentHtml = await ApiResponseHttpClient.GetStringAsync(url, token).ConfigureAwait(false);
+                    allNews.AddRange(ParseTaiwanNews(fragmentHtml, type));
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    SharedStatic.InstanceLogger.LogWarning(
+                        "[PerfectWorldNews] Failed to fetch/parse Taiwan news fragment '{Url}': {Msg}", url, ex.Message);
+                }
+            }
+
+            _newsItems = allNews;
+        }
+
+        if (!string.IsNullOrEmpty(launcherPageUrl))
+        {
+            try
+            {
+                string pageHtml = await ApiResponseHttpClient.GetStringAsync(launcherPageUrl, token).ConfigureAwait(false);
+                _socialItems = ParseSocialEwmList(pageHtml);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                SharedStatic.InstanceLogger.LogWarning(
+                    "[PerfectWorldNews] Failed to fetch/parse Taiwan launcher page: {Msg}", ex.Message);
+            }
+        }
     }
 
     public override void GetNewsEntries(out nint handle, out int count, out bool isDisposable, out bool isAllocated)
@@ -181,7 +284,7 @@ public partial class PerfectWorldLauncherApiNews : LauncherApiNewsBase
         for (int i = 0; i < count; i++)
         {
             SocialItem item        = _socialItems[i];
-            string     displayName = PerfectWorldSocialMediaIcons.ResolveDisplayName(item.Key);
+            string     displayName = PerfectWorldSocialMediaIcons.ResolveDisplayName(item.Key, item.Tip);
 
             ref LauncherSocialMediaEntry entry = ref memory[i];
             entry.WriteIcon(PerfectWorldSocialMediaIcons.Resolve(item.Key));
@@ -228,16 +331,18 @@ public partial class PerfectWorldLauncherApiNews : LauncherApiNewsBase
                 _ => LauncherNewsEntryType.Event
             };
 
-            foreach (Match im in NewsItemRegex().Matches(blocks[b].Groups[1].Value))
+            foreach (Match li in GenericLiRegex().Matches(blocks[b].Groups[1].Value))
             {
-                string title = WebUtility.HtmlDecode(im.Groups[2].Value).Trim();
-                if (string.IsNullOrEmpty(title))
-                {
-                    continue;
-                }
+                string body = li.Groups[1].Value;
+                Match linkMatch = GenericAnchorRegex().Match(body);
+                if (!linkMatch.Success) continue;
 
-                string href = im.Groups[1].Value.Trim();
-                string date = WebUtility.HtmlDecode(im.Groups[3].Value).Trim();
+                string title = CleanHtmlText(linkMatch.Groups[2].Value);
+                if (string.IsNullOrEmpty(title)) continue;
+
+                string href = WebUtility.HtmlDecode(linkMatch.Groups[1].Value).Trim();
+                MatchCollection spans = GenericSpanRegex().Matches(body);
+                string date = spans.Count > 0 ? CleanHtmlText(spans[^1].Groups[1].Value) : string.Empty;
                 items.Add(new NewsItem(title, AbsolutizeUrl(href), date, type));
             }
         }
@@ -309,12 +414,13 @@ public partial class PerfectWorldLauncherApiNews : LauncherApiNewsBase
             string  body = li.Groups[2].Value;
 
             Match   hrefMatch = EwmHrefRegex().Match(body);
+            if (!hrefMatch.Success) hrefMatch = ShareHrefRegex().Match(body);
             Match   imgMatch  = EwmImgRegex().Match(body);
             Match   tipMatch  = EwmTipRegex().Match(body);
 
-            string? click = hrefMatch.Success ? WebUtility.HtmlDecode(hrefMatch.Groups[1].Value).Trim() : null;
-            string? img   = imgMatch.Success ? imgMatch.Groups[1].Value.Trim() : null;
-            string? tip   = tipMatch.Success ? WebUtility.HtmlDecode(tipMatch.Groups[1].Value).Trim() : null;
+            string? click = hrefMatch.Success ? NormalizeHttpOrRelativeUrl(WebUtility.HtmlDecode(hrefMatch.Groups[1].Value).Trim()) : null;
+            string? img   = imgMatch.Success ? NormalizeHttpOrRelativeUrl(WebUtility.HtmlDecode(imgMatch.Groups[1].Value).Trim()) : null;
+            string? tip   = tipMatch.Success ? CleanHtmlText(tipMatch.Groups[1].Value) : null;
 
             items.Add(new SocialItem(key, click, img, tip));
         }
@@ -360,18 +466,18 @@ public partial class PerfectWorldLauncherApiNews : LauncherApiNewsBase
         return items;
     }
 
-    private List<CarouselItem> ParseCarousel(string js)
+    private List<CarouselItem> ParseCarousel(string js, string carouselKey)
     {
         var items = new List<CarouselItem>();
 
-        string? jsonObject = ExtractJsonObjectContainingKey(js, _config.BannerJsCarouselKey);
+        string? jsonObject = ExtractJsonObjectContainingKey(js, carouselKey);
         if (string.IsNullOrEmpty(jsonObject))
         {
             return items;
         }
 
         using var doc = JsonDocument.Parse(jsonObject);
-        if (!doc.RootElement.TryGetProperty(_config.BannerJsCarouselKey, out JsonElement lb1) ||
+        if (!doc.RootElement.TryGetProperty(carouselKey, out JsonElement lb1) ||
             lb1.ValueKind != JsonValueKind.Array)
         {
             return items;
@@ -458,11 +564,172 @@ public partial class PerfectWorldLauncherApiNews : LauncherApiNewsBase
         return -1;
     }
 
+    private List<CarouselItem> ParseTaiwanCarousel(string html, DateTimeOffset now)
+    {
+        var items = new List<CarouselItem>();
+        foreach (Match div in TaiwanCarouselItemRegex().Matches(html))
+        {
+            string attrs = div.Groups[1].Value;
+            string body = div.Groups[2].Value;
+
+            Match onMatch = HtmlAttrOnRegex().Match(attrs);
+            Match offMatch = HtmlAttrOffRegex().Match(attrs);
+            if (!onMatch.Success || !offMatch.Success ||
+                !TryParseTaiwanDate(onMatch.Groups[1].Value, out DateTimeOffset on) ||
+                !TryParseTaiwanDate(offMatch.Groups[1].Value, out DateTimeOffset off) ||
+                on > off || now < on || now > off)
+            {
+                continue;
+            }
+
+            Match anchor = ShareHrefRegex().Match(body);
+            Match imgTag = ImgTagRegex().Match(body);
+            if (!anchor.Success || !imgTag.Success) continue;
+
+            string? link = NormalizeHttpOrRelativeUrl(WebUtility.HtmlDecode(anchor.Groups[1].Value).Trim());
+            Match srcMatch = HtmlAttrSrcRegex().Match(imgTag.Value);
+            string? img = srcMatch.Success
+                ? NormalizeHttpOrRelativeUrl(WebUtility.HtmlDecode(srcMatch.Groups[1].Value).Trim())
+                : null;
+            if (string.IsNullOrEmpty(link) || string.IsNullOrEmpty(img)) continue;
+
+            Match altMatch = HtmlAttrAltRegex().Match(imgTag.Value);
+            string title = altMatch.Success ? CleanHtmlText(altMatch.Groups[1].Value) : string.Empty;
+            if (title == "...") title = string.Empty;
+
+            items.Add(new CarouselItem(title, img, link));
+        }
+
+        return items;
+    }
+
+    private List<NewsItem> ParseTaiwanNews(string html, LauncherNewsEntryType type)
+    {
+        var items = new List<NewsItem>();
+        var seenLinks = new HashSet<string>(StringComparer.Ordinal);
+
+        // Prefer <li> blocks so we can pair each anchor with its sibling date/time element.
+        MatchCollection blocks = GenericLiRegex().Matches(html);
+        if (blocks.Count > 0)
+        {
+            foreach (Match li in blocks)
+            {
+                TryAddTaiwanNewsFromFragment(li.Groups[1].Value, type, seenLinks, items);
+            }
+        }
+
+        if (items.Count == 0)
+        {
+            TryAddTaiwanNewsFromFragment(html, type, seenLinks, items);
+        }
+
+        return items;
+    }
+
+    private void TryAddTaiwanNewsFromFragment(
+        string fragment,
+        LauncherNewsEntryType type,
+        HashSet<string> seenLinks,
+        List<NewsItem> items)
+    {
+        foreach (Match anchor in TaiwanNewsAnchorRegex().Matches(fragment))
+        {
+            string openAttrs = anchor.Groups[1].Value;
+            string innerHtml = anchor.Groups[2].Value;
+
+            Match hrefMatch = HtmlAttrHrefRegex().Match(openAttrs);
+            if (!hrefMatch.Success) continue;
+
+            string? link = NormalizeHttpOrRelativeUrl(WebUtility.HtmlDecode(hrefMatch.Groups[1].Value).Trim());
+            if (string.IsNullOrEmpty(link) ||
+                !Uri.TryCreate(link, UriKind.Absolute, out Uri? uri) ||
+                !string.Equals(uri.Host, "nte.iwplay.com.tw", StringComparison.OrdinalIgnoreCase) ||
+                !uri.AbsolutePath.StartsWith("/news/view/", StringComparison.Ordinal) ||
+                !seenLinks.Add(link))
+            {
+                continue;
+            }
+
+            string title = string.Empty;
+            Match headingMatch = TaiwanNewsHeadingRegex().Match(innerHtml);
+            if (headingMatch.Success) title = CleanHtmlText(headingMatch.Groups[2].Value);
+            if (string.IsNullOrEmpty(title))
+            {
+                Match titleAttr = HtmlAttrTitleRegex().Match(openAttrs);
+                if (titleAttr.Success) title = CleanHtmlText(titleAttr.Groups[1].Value);
+            }
+            if (string.IsNullOrEmpty(title)) title = CleanHtmlText(innerHtml);
+            if (string.IsNullOrEmpty(title)) continue;
+
+            Match dateMatch = TaiwanNewsDateRegex().Match(fragment);
+            string date = dateMatch.Success ? CleanHtmlText(dateMatch.Groups[2].Value) : string.Empty;
+            items.Add(new NewsItem(title, link, date, type));
+        }
+    }
+
+    private static bool TryParseTaiwanDate(string value, out DateTimeOffset result)
+    {
+        string trimmed = value.Trim();
+        if (DateTime.TryParseExact(
+                trimmed,
+                ["yyyy/MM/dd HH:mm:ss", "yyyy-MM-dd HH:mm:ss"],
+                CultureInfo.InvariantCulture,
+                DateTimeStyles.None,
+                out DateTime parsed))
+        {
+            result = new DateTimeOffset(DateTime.SpecifyKind(parsed, DateTimeKind.Unspecified), TimeSpan.FromHours(8));
+            return true;
+        }
+
+        result = default;
+        return false;
+    }
+
+    private string? NormalizeHttpOrRelativeUrl(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value) ||
+            value.StartsWith('#') ||
+            value.StartsWith("javascript:", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        string resolved = AbsolutizeUrl(value);
+        return Uri.TryCreate(resolved, UriKind.Absolute, out Uri? uri) &&
+               uri.Scheme is "http" or "https" &&
+               string.IsNullOrEmpty(uri.UserInfo)
+            ? uri.AbsoluteUri
+            : null;
+    }
+
+    private static string CleanHtmlText(string raw)
+    {
+        if (string.IsNullOrEmpty(raw)) return string.Empty;
+        string stripped = HtmlTagRegex().Replace(raw, " ");
+        string decoded = WebUtility.HtmlDecode(stripped).Trim();
+        return WhitespaceCollapseRegex().Replace(decoded, " ");
+    }
+
     private string AbsolutizeUrl(string href)
     {
-        if (string.IsNullOrEmpty(href) || href.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+        if (string.IsNullOrEmpty(href))
         {
-            return href;
+            return string.Empty;
+        }
+
+        if (Uri.TryCreate(href, UriKind.Absolute, out Uri? abs))
+        {
+            return abs.AbsoluteUri;
+        }
+
+        if (href.StartsWith("//", StringComparison.Ordinal))
+        {
+            return "https:" + href;
+        }
+
+        if (Uri.TryCreate(new Uri(_config.NewsLinkBaseUrl.TrimEnd('/') + "/"), href, out Uri? rel))
+        {
+            return rel.AbsoluteUri;
         }
 
         return _config.NewsLinkBaseUrl.TrimEnd('/') + "/" + href.TrimStart('/');
@@ -489,17 +756,65 @@ public partial class PerfectWorldLauncherApiNews : LauncherApiNewsBase
 
     private readonly record struct SocialItem(string Key, string? ClickUrl, string? QrImage, string? Tip);
 
-    [GeneratedRegex(@"class=""news-cont""[^>]*>\s*<ul>(.*?)</ul>", RegexOptions.Singleline)]
+    [GeneratedRegex(@"class=""[^""]*\bnews-cont\b[^""]*""[^>]*>\s*<ul[^>]*>(.*?)</ul>", RegexOptions.Singleline | RegexOptions.IgnoreCase)]
     private static partial Regex NewsContRegex();
 
-    [GeneratedRegex(@"<a\s+href=""([^""]+)""[^>]*>(.*?)</a>\s*<span>([^<]*)</span>", RegexOptions.Singleline)]
-    private static partial Regex NewsItemRegex();
+    [GeneratedRegex(@"<li[^>]*>(.*?)</li>", RegexOptions.Singleline | RegexOptions.IgnoreCase)]
+    private static partial Regex GenericLiRegex();
 
-    [GeneratedRegex(@"<ul class=""ewm-list"">(.*?)</ul>", RegexOptions.Singleline)]
+    [GeneratedRegex(@"<a\s+[^>]*href=""([^""]+)""[^>]*>(.*?)</a>", RegexOptions.Singleline | RegexOptions.IgnoreCase)]
+    private static partial Regex GenericAnchorRegex();
+
+    [GeneratedRegex(@"<span[^>]*>(.*?)</span>", RegexOptions.Singleline | RegexOptions.IgnoreCase)]
+    private static partial Regex GenericSpanRegex();
+
+    [GeneratedRegex(@"<ul[^>]*class=""[^""]*\bewm-list\b[^""]*""[^>]*>(.*?)</ul>", RegexOptions.Singleline | RegexOptions.IgnoreCase)]
     private static partial Regex EwmListRegex();
 
-    [GeneratedRegex(@"<li class=""icon-([^""]+)"">(.*?)</li>", RegexOptions.Singleline)]
+    [GeneratedRegex(@"<li[^>]*class=""[^""]*\bicon-([a-zA-Z0-9_-]+)[^""]*""[^>]*>(.*?)</li>", RegexOptions.Singleline | RegexOptions.IgnoreCase)]
     private static partial Regex EwmItemRegex();
+
+    [GeneratedRegex(@"setNewsBanner\s*\(\s*['""\s]*(lb1_[a-z]+)['""\s]*\s*\)", RegexOptions.IgnoreCase)]
+    private static partial Regex SetNewsBannerKeyRegex();
+
+    [GeneratedRegex(@"<div\b([^>]*\bclass\s*=\s*""[^""]*\bcarousel-item\b[^""]*""[^>]*)>(.*?)</div>", RegexOptions.Singleline | RegexOptions.IgnoreCase)]
+    private static partial Regex TaiwanCarouselItemRegex();
+
+    [GeneratedRegex(@"\bon\s*=\s*""([^""]+)""", RegexOptions.IgnoreCase)]
+    private static partial Regex HtmlAttrOnRegex();
+
+    [GeneratedRegex(@"\boff\s*=\s*""([^""]+)""", RegexOptions.IgnoreCase)]
+    private static partial Regex HtmlAttrOffRegex();
+
+    [GeneratedRegex(@"<img\b[^>]*>", RegexOptions.Singleline | RegexOptions.IgnoreCase)]
+    private static partial Regex ImgTagRegex();
+
+    [GeneratedRegex(@"\bsrc\s*=\s*""([^""]+)""", RegexOptions.IgnoreCase)]
+    private static partial Regex HtmlAttrSrcRegex();
+
+    [GeneratedRegex(@"\balt\s*=\s*""([^""]*)""", RegexOptions.IgnoreCase)]
+    private static partial Regex HtmlAttrAltRegex();
+
+    [GeneratedRegex(@"\bhref\s*=\s*""([^""]+)""", RegexOptions.IgnoreCase)]
+    private static partial Regex HtmlAttrHrefRegex();
+
+    [GeneratedRegex(@"\btitle\s*=\s*""([^""]*)""", RegexOptions.IgnoreCase)]
+    private static partial Regex HtmlAttrTitleRegex();
+
+    [GeneratedRegex(@"<a\b([^>]*\bhref\s*=\s*""[^""]*/news/view/[^""]*""[^>]*)>(.*?)</a>", RegexOptions.Singleline | RegexOptions.IgnoreCase)]
+    private static partial Regex TaiwanNewsAnchorRegex();
+
+    [GeneratedRegex(@"<([a-zA-Z0-9]+)\b[^>]*\bclass\s*=\s*""[^""]*(?:intelSlideTit|latestnews-title)[^""]*""[^>]*>(.*?)</\1>", RegexOptions.Singleline | RegexOptions.IgnoreCase)]
+    private static partial Regex TaiwanNewsHeadingRegex();
+
+    [GeneratedRegex(@"<([a-zA-Z0-9]+)\b[^>]*\bclass\s*=\s*""[^""]*(?:time|date)[^""]*""[^>]*>(.*?)</\1>", RegexOptions.Singleline | RegexOptions.IgnoreCase)]
+    private static partial Regex TaiwanNewsDateRegex();
+
+    [GeneratedRegex(@"<[^>]+>", RegexOptions.Singleline)]
+    private static partial Regex HtmlTagRegex();
+
+    [GeneratedRegex(@"\s+")]
+    private static partial Regex WhitespaceCollapseRegex();
 
     [GeneratedRegex(@"class=""ewm-title""\s+href=""([^""]+)""")]
     private static partial Regex EwmHrefRegex();

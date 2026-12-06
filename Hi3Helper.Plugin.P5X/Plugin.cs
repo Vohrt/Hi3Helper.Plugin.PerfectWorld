@@ -1,5 +1,6 @@
 using System;
 using System.Runtime.InteropServices.Marshalling;
+using Hi3Helper.PerfectWorld.Core.Localization;
 using Hi3Helper.Plugin.Core;
 using Hi3Helper.Plugin.Core.Management.PresetConfig;
 using Hi3Helper.Plugin.Core.Update;
@@ -22,12 +23,12 @@ public partial class P5xPlugin : PluginBase
 
     public override void GetPluginName(out string result)
     {
-        result = "Persona 5: The Phantom X Plugin";
+        result = PerfectWorldLocalization.Get("P5x.PluginName");
     }
 
     public override void GetPluginDescription(out string result)
     {
-        result = "A plugin for Persona 5: The Phantom X (P5X) in Collapse Launcher";
+        result = PerfectWorldLocalization.Get("P5x.PluginDesc");
     }
 
     public override void GetPluginAuthor(out string result)

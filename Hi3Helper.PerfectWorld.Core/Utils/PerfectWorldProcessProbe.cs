@@ -6,6 +6,8 @@ using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Threading;
 using System.Threading.Tasks;
+using Hi3Helper.PerfectWorld.Core.Localization;
+using Hi3Helper.PerfectWorld.Core.Management;
 using Microsoft.Win32.SafeHandles;
 
 namespace Hi3Helper.PerfectWorld.Core.Utils;
@@ -145,8 +147,8 @@ internal static partial class PerfectWorldProcessProbe
 
         if (IsMatchingProcessRunning(gameProcName, pid => MatchesImagePath(pid, gameExePath)))
         {
-            throw new IOException(
-                $"The game process ({Path.GetFileName(gameExePath)}) is currently running from '{normalizedRoot}'. Close the game before installing, updating, or repairing.");
+            throw new PerfectWorldBusyException(PerfectWorldLocalization.Format(
+                "Error.GameRunningFmt", Path.GetFileName(gameExePath), normalizedRoot));
         }
 
         string launcherDir = Path.Combine(normalizedRoot, config.LauncherRootDirName);
@@ -155,8 +157,8 @@ internal static partial class PerfectWorldProcessProbe
             if (string.IsNullOrWhiteSpace(baseName)) continue;
             if (IsMatchingProcessRunning(baseName, pid => IsUnderDirectory(pid, launcherDir) == true))
             {
-                throw new IOException(
-                    $"The official launcher process ({baseName}.exe) is currently running from '{launcherDir}'. Close it before installing, updating, or repairing.");
+                throw new PerfectWorldBusyException(PerfectWorldLocalization.Format(
+                    "Error.LauncherRunningFmt", baseName, launcherDir));
             }
         }
     }

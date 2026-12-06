@@ -164,6 +164,23 @@ public sealed class PerfectWorldGameConfig
     public string? LogoOverlayRccPath { get; init; }
 
     /// <summary>
+    ///     Optional locale-aware resolver returning the virtual <c>qres</c> path of the PNG overlay for the active
+    ///     host locale (e.g. NTE Global <c>res/res/3000001/image_lang/{lang}/main/slogan.png</c>). When set, takes
+    ///     precedence over <see cref="LogoOverlayRccPath"/>.
+    /// </summary>
+    public Func<string?, string?>? LogoOverlayRccPathResolver { get; init; }
+
+    /// <summary>Resolves the active built-in logo/slogan <c>qres</c> path for <paramref name="locale"/>.</summary>
+    public string? ResolveLogoOverlayRccPath(string? locale = null) =>
+        LogoOverlayRccPathResolver?.Invoke(locale) ?? LogoOverlayRccPath;
+
+    /// <summary>Returns <see langword="true"/> when this game ships a built-in slogan/logo overlay in its resource pack.</summary>
+    public bool HasBuiltInLogoOverlay => LogoOverlayRccPathResolver != null || !string.IsNullOrEmpty(LogoOverlayRccPath);
+
+    /// <summary>Stable storage/cache key for this game/region (<see cref="SettingsProfileKey"/> or <see cref="AppId"/>).</summary>
+    public string EffectiveProfileKey => string.IsNullOrWhiteSpace(SettingsProfileKey) ? AppId : SettingsProfileKey.Trim();
+
+    /// <summary>
     ///     Optional path suffix inside the launcher self-update <c>AllFiles.xml</c> manifest that points to the
     ///     vendor's <c>qres</c> resource pack archive (e.g. <c>/ResData/1264.dat</c> or <c>/ResData/1289.dat</c>).
     ///     Used to fetch and cache the pack from the launcher CDN when the game is not installed locally yet (so
