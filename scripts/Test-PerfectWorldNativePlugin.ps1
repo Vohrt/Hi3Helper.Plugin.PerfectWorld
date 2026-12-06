@@ -56,6 +56,9 @@ public static class PerfectWorldAbiProbe
 
     // COM stdcall vtable delegates
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int ComQueryInterfaceDelegate(IntPtr thisPtr, ref Guid iid, out IntPtr ppv);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate uint ComAddRefReleaseDelegate(IntPtr thisPtr);
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
@@ -188,7 +191,8 @@ public static class PerfectWorldAbiProbe
 
         Guid iidPlugin = new Guid(new byte[] { 108, 108, 111, 67, 112, 97, 101, 115, 114, 127, 0, 0, 0, 0, 0, 16 });
         IntPtr pluginPtr;
-        int hr = Marshal.QueryInterface(pluginRawPtr, ref iidPlugin, out pluginPtr);
+        var pluginQiFn = Marshal.GetDelegateForFunctionPointer<ComQueryInterfaceDelegate>(GetVTableSlot(pluginRawPtr, 0));
+        int hr = pluginQiFn(pluginRawPtr, ref iidPlugin, out pluginPtr);
         if (hr != 0 || pluginPtr == IntPtr.Zero)
             throw new InvalidOperationException("IUnknown.QueryInterface(IID_IPlugin) failed HR=0x" + hr.ToString("X8"));
 
@@ -215,7 +219,8 @@ public static class PerfectWorldAbiProbe
 
         Guid iidPreset = new Guid("436f6c6c-6170-7365-727f-000000000011");
         IntPtr presetPtr;
-        hr = Marshal.QueryInterface(presetRawPtr, ref iidPreset, out presetPtr);
+        var presetQiFn = Marshal.GetDelegateForFunctionPointer<ComQueryInterfaceDelegate>(GetVTableSlot(presetRawPtr, 0));
+        hr = presetQiFn(presetRawPtr, ref iidPreset, out presetPtr);
         if (hr != 0 || presetPtr == IntPtr.Zero)
             throw new InvalidOperationException("IUnknown.QueryInterface(IID_IPluginPresetConfig) failed: hr=0x" + hr.ToString("X8"));
 
