@@ -41,12 +41,12 @@ public static class PerfectWorldResDataBackground
     /// <summary>
     ///     Extracts the launcher background PNG from a <c>qres</c> pack, writing it to <paramref name="cacheDir"/>
     ///     and returning its absolute path, or <see langword="null"/> if the pack is missing/unreadable or holds
-    ///     no matching image. The extraction is cached by the pack's size + last-write-time.
+    ///     no matching image. Uses the exact Qt <c>qres</c> directory tree parser first (handling zlib-compressed
+    ///     entries cleanly) and falls back to raw PNG signature scanning. The extraction is cached by the pack's
+    ///     size + last-write-time.
     /// </summary>
-    /// <param name="datPath">Absolute path to the vendor <c>qres</c> pack (e.g. <c>...\ResData\1264.dat</c>).</param>
-    /// <param name="cacheDir">Directory to write the extracted PNG into (created if needed).</param>
-    /// <param name="cacheBaseName">Base file name (without extension) for the cached PNG + its meta sidecar.</param>
-    public static string? TryExtractBackground(string datPath, string cacheDir, string cacheBaseName)
+    public static string? TryExtractBackground(string datPath, string cacheDir, string cacheBaseName,
+        string? exactRccPath = null)
     {
         if (string.IsNullOrEmpty(datPath) || !File.Exists(datPath))
         {
@@ -83,27 +83,84 @@ public static class PerfectWorldResDataBackground
             return null;
         }
 
+        byte[]? extractedBytes = null;
+        if (!string.IsNullOrWhiteSpace(exactRccPath) &&
+            PerfectWorldQtResource.TryReadFile(data, exactRccPath, out byte[] exactBytes) &&
+            exactBytes.Length >= 8 && IsMatch(exactBytes, 0, PngSignature))
+        {
+            extractedBytes = exactBytes;
+        }
+        else if (PerfectWorldQtResource.TryReadLargestLandscapePng(data, MinBackgroundWidth, out byte[] treeBytes))
+        {
+            extractedBytes = treeBytes;
+        }
+
+        if (extractedBytes != null)
+        {
+            return WriteCachedPng(outPng, outMeta, signature, extractedBytes, 0, extractedBytes.Length);
+        }
+
         if (!TryFindBackgroundPng(data, out int start, out int length))
         {
             return null;
         }
 
+        return WriteCachedPng(outPng, outMeta, signature, data, start, length);
+    }
+
+    /// <summary>
+    ///     Extracts a specific PNG overlay (such as a game logo or version slogan) by its exact Qt <c>qres</c>
+    ///     virtual path (e.g. <c>res/res/1289/main/slogan.png</c>), caching by pack signature.
+    /// </summary>
+    public static string? TryExtractRccPng(string datPath, string rccPath, string cacheDir, string cacheBaseName)
+    {
+        if (string.IsNullOrEmpty(datPath) || string.IsNullOrWhiteSpace(rccPath) || !File.Exists(datPath))
+            return null;
+
+        FileInfo info;
+        try { info = new FileInfo(datPath); }
+        catch { return null; }
+
+        string outPng    = Path.Combine(cacheDir, cacheBaseName + ".png");
+        string outMeta   = Path.Combine(cacheDir, cacheBaseName + ".meta");
+        string signature = BuildPackSignature(info) + ":" + rccPath;
+
+        if (TryReadValidCache(outPng, outMeta, signature))
+            return outPng;
+
+        byte[] data;
+        try { data = File.ReadAllBytes(datPath); }
+        catch { return null; }
+
+        if (!PerfectWorldQtResource.TryReadFile(data, rccPath, out byte[] png) ||
+            png.Length < 8 || !IsMatch(png, 0, PngSignature))
+            return null;
+
+        return WriteCachedPng(outPng, outMeta, signature, png, 0, png.Length);
+    }
+
+    private static string? WriteCachedPng(string outPng, string outMeta, string signature,
+        byte[] buffer, int offset, int count)
+    {
         try
         {
-            Directory.CreateDirectory(cacheDir);
-            using (var fs = new FileStream(outPng, FileMode.Create, FileAccess.Write, FileShare.Read))
+            string? dir = Path.GetDirectoryName(outPng);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+
+            string tempPng = outPng + ".tmp";
+            using (var fs = new FileStream(tempPng, FileMode.Create, FileAccess.Write, FileShare.None))
             {
-                fs.Write(data, start, length);
+                fs.Write(buffer, offset, count);
             }
 
+            File.Move(tempPng, outPng, overwrite: true);
             File.WriteAllText(outMeta, signature);
+            return outPng;
         }
         catch
         {
             return null;
         }
-
-        return outPng;
     }
 
     /// <summary>

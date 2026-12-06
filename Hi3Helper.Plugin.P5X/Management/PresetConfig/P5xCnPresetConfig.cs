@@ -39,6 +39,8 @@ public partial class P5xCnPresetConfig : PluginPresetConfigBase
     // the shim whose process name ("P5X") collides with the real game's, so it is never used here.
     private const string LauncherAppName = @"P5XLaunch\P5XGame.exe";
 
+    internal static PerfectWorldGameConfig Config => P5xGameConfig;
+
     private static readonly PerfectWorldGameConfig P5xGameConfig = new()
     {
         AppId                            = "1264",
@@ -81,8 +83,15 @@ public partial class P5xCnPresetConfig : PluginPresetConfigBase
         // already updated. The generic writer handles P5X's shape (no paks, no voice sections → empty <BaseVerson>).
         WritePatcherState                   = true,
         // P5X publishes no dynamic bgimgs/ folder (unlike 异环); its home key-visual lives inside the installed
-        // vendor 'qres' resource pack. The media provider extracts the background from this pack post-install.
+        // vendor 'qres' resource pack (and is also published in AllFiles.xml for pre-install extraction).
         LocalBackgroundResPackRelativePath = @"P5XLaunch\ResData\1264.dat",
+        RemoteResPackManifestSuffix        = "/ResData/1264.dat",
+        RegistryInstallLocations           =
+        [
+            (@"SOFTWARE\PerfectWorld\P5X", "InstallPath"),
+            (@"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\P5X", "InstallLocation")
+        ],
+        SettingsProfileKey                 = "P5X",
         // ---- DLL-injection auto-click launch path (ON by default; see README "P5X auto-click") ----
         // Symmetric to 异环: when enabled AND elevated, the plugin injects PwAutoClick.dll into P5XGame.exe and invokes
         // the same "gameActionBtnClicked" slot on the shared "BackgroudStageScheduler" context object once P5XGame logs

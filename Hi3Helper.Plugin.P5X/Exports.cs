@@ -9,7 +9,8 @@ public partial class Exports : SharedStaticV1Ext<Exports>
 {
     static Exports()
     {
-        Load<P5xPlugin>(!RuntimeFeature.IsDynamicCodeCompiled ? new GameVersion(1, 0, 0, 0) : default);
+        Load<P5xPlugin>(PluginVersion.Value);
+        RegisterIntegrityExports();
     }
 
     [UnmanagedCallersOnly(EntryPoint = "TryGetApiExport", CallConvs = [typeof(CallConvCdecl)])]

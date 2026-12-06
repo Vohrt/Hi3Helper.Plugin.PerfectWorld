@@ -1,18 +1,44 @@
 <Project>
 
   <!--
-    SharpHPatchZ (the upstream CollapseLauncher/SharpHDiffPatch.Core v3 submodule) multi-targets
-    netstandard2.0;net6.0..net11.0. The net11.0 leg requires a .NET 11 SDK, but this solution builds
-    with net10.0, so building the submodule here fails with NETSDK1045 even though its net10.0 leg is
-    perfectly usable.
-
-    This targets file runs AFTER the submodule's own csproj, so it can narrow the framework list
-    without editing the submodule (which must stay a pristine upstream checkout). The plugin Core
-    only ever consumes net10.0, so dropping the net11.0 leg changes nothing for shipped assemblies.
+    Never let a global /p:Version=... property leak into referenced submodules (especially Hi3Helper.Plugin.Core,
+    whose AssemblyVersion IS PluginStandardVersion = 0.1.7.0).
   -->
-  <PropertyGroup Condition="'$(MSBuildProjectName)' == 'SharpHPatchZ'">
-    <TargetFrameworks>net10.0</TargetFrameworks>
-    <TargetFramework>net10.0</TargetFramework>
+  <ItemGroup Condition="'$(MSBuildProjectName)' == 'Hi3Helper.PerfectWorld.Core' Or '$(MSBuildProjectName)' == 'Hi3Helper.Plugin.NTE' Or '$(MSBuildProjectName)' == 'Hi3Helper.Plugin.P5X'">
+    <ProjectReference Update="@(ProjectReference)">
+      <GlobalPropertiesToRemove>%(GlobalPropertiesToRemove);Version;VersionPrefix;VersionSuffix;AssemblyVersion;FileVersion</GlobalPropertiesToRemove>
+    </ProjectReference>
+  </ItemGroup>
+
+  <!--
+    Allow CI/developers to override the thin plugin version via /p:PluginVersion=1.2.3 without affecting submodules,
+    and bake that exact version into a compile-time GameVersion constant (PluginVersion.Value) so GetPluginVersion()
+    works identically across standard and NoReflection NativeAOT publish profiles.
+  -->
+  <PropertyGroup Condition="('$(MSBuildProjectName)' == 'Hi3Helper.Plugin.NTE' Or '$(MSBuildProjectName)' == 'Hi3Helper.Plugin.P5X') And '$(PluginVersion)' != ''">
+    <Version>$(PluginVersion)</Version>
+    <AssemblyVersion>$([System.String]::Copy('$(PluginVersion)').Split('-')[0].Split('+')[0])</AssemblyVersion>
+    <FileVersion>$([System.String]::Copy('$(PluginVersion)').Split('-')[0].Split('+')[0])</FileVersion>
   </PropertyGroup>
+
+  <Target Name="GeneratePluginVersion"
+          BeforeTargets="CoreCompile"
+          Condition="'$(MSBuildProjectName)' == 'Hi3Helper.Plugin.NTE' Or '$(MSBuildProjectName)' == 'Hi3Helper.Plugin.P5X'">
+    <PropertyGroup>
+      <_PluginVersionSource>$(IntermediateOutputPath)PluginVersion.g.cs</_PluginVersionSource>
+      <_PluginVersionRaw Condition="'$(PluginVersion)' != ''">$(PluginVersion)</_PluginVersionRaw>
+      <_PluginVersionRaw Condition="'$(_PluginVersionRaw)' == '' And '$(Version)' != ''">$(Version)</_PluginVersionRaw>
+      <_PluginVersionRaw Condition="'$(_PluginVersionRaw)' == ''">$(VersionPrefix)</_PluginVersionRaw>
+      <_PluginVersionRaw Condition="'$(_PluginVersionRaw)' == ''">1.0.0</_PluginVersionRaw>
+      <_PluginVersionString>$([System.String]::Copy('$(_PluginVersionRaw)').Split('-')[0].Split('+')[0])</_PluginVersionString>
+    </PropertyGroup>
+    <WriteLinesToFile File="$(_PluginVersionSource)"
+                      Lines="namespace $(RootNamespace)%3B internal static class PluginVersion { internal static readonly Hi3Helper.Plugin.Core.Management.GameVersion Value = new(&quot;$(_PluginVersionString)&quot;)%3B }"
+                      Overwrite="true"
+                      WriteOnlyWhenDifferent="true" />
+    <ItemGroup>
+      <Compile Include="$(_PluginVersionSource)" />
+    </ItemGroup>
+  </Target>
 
 </Project>

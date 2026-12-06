@@ -13,12 +13,76 @@ namespace Hi3Helper.PerfectWorld.Core.Management;
 
 public partial class PerfectWorldGameInstaller
 {
+    private const int HybridPakRangeMaxEntries = 8;
+    private const long HybridPakMinSizeBytes = 1024L * 1024;
+
     /// <summary>
-    ///     Returns <c>true</c> when every file packed inside <paramref name="pak"/> is already present on disk with
-    ///     the expected size (and, when <paramref name="verifyHash"/> is set, the expected MD5). A pak is treated as
-    ///     atomic: if any packed file is missing or wrong, the whole pak must be re-downloaded because its entries
-    ///     are not individually addressable on the CDN.
+    ///     Describes a pak archive that has missing or mismatched entries, together with whether those entries should
+    ///     be fetched directly via HTTP Range requests instead of downloading the whole pak blob.
     /// </summary>
+    internal sealed record PakWorkItem(
+        PerfectWorldPakEntry Pak,
+        List<PerfectWorldPakFile> MissingFiles,
+        bool UseRangeFetch)
+    {
+        public long PlannedTransferBytes => UseRangeFetch
+            ? MissingFiles.Sum(f => f.Size)
+            : Pak.FileSize;
+
+        public int ReportedFileCount => UseRangeFetch
+            ? MissingFiles.Count
+            : Pak.Files.Count;
+    }
+
+    internal static PakWorkItem CreatePakWorkItem(PerfectWorldPakEntry pak, List<PerfectWorldPakFile> missingFiles)
+    {
+        long missingBytes = 0;
+        bool validBounds = true;
+        foreach (PerfectWorldPakFile f in missingFiles)
+        {
+            if (f.Offset < 0 || f.Size <= 0 || f.Offset + f.Size > pak.FileSize)
+            {
+                validBounds = false;
+                break;
+            }
+            missingBytes += f.Size;
+        }
+
+        bool useRange = validBounds &&
+                        missingFiles.Count > 0 &&
+                        missingFiles.Count <= HybridPakRangeMaxEntries &&
+                        pak.FileSize >= HybridPakMinSizeBytes &&
+                        missingBytes > 0 &&
+                        missingBytes < pak.FileSize / 4;
+
+        return new PakWorkItem(pak, missingFiles, useRange);
+    }
+
+    /// <summary>
+    ///     Returns the subset of packed files in <paramref name="pak"/> that are missing or fail size/MD5 validation.
+    /// </summary>
+    private static async Task<List<PerfectWorldPakFile>> GetMissingPakEntriesAsync(
+        PerfectWorldPakEntry pak, string installPath, bool verifyHash, CancellationToken token,
+        HashSet<string>? targetFilterPaths = null)
+    {
+        var missing = new List<PerfectWorldPakFile>();
+        foreach (PerfectWorldPakFile file in pak.Files)
+        {
+            token.ThrowIfCancellationRequested();
+            if (targetFilterPaths != null && !targetFilterPaths.Contains(file.Filename))
+                continue;
+
+            string destPath = PerfectWorldDownloadSpace.ResolveSafePath(installPath, file.Filename);
+            bool ok = File.Exists(destPath) &&
+                      new FileInfo(destPath).Length == file.Size &&
+                      (!verifyHash || await CheckMd5Async(destPath, file.Md5, token).ConfigureAwait(false));
+
+            if (!ok) missing.Add(file);
+        }
+
+        return missing;
+    }
+
     private static async Task<bool> IsPakCompleteAsync(PerfectWorldPakEntry pak, string installPath, bool verifyHash,
         CancellationToken token)
     {
@@ -26,7 +90,7 @@ public partial class PerfectWorldGameInstaller
         {
             token.ThrowIfCancellationRequested();
 
-            string destPath = Path.Combine(installPath, file.Filename.Replace('/', Path.DirectorySeparatorChar));
+            string destPath = PerfectWorldDownloadSpace.ResolveSafePath(installPath, file.Filename);
             if (!File.Exists(destPath)) return false;
             if (new FileInfo(destPath).Length != file.Size) return false;
             if (verifyHash && !await CheckMd5Async(destPath, file.Md5, token).ConfigureAwait(false)) return false;
@@ -36,12 +100,10 @@ public partial class PerfectWorldGameInstaller
     }
 
     /// <summary>
-    ///     Downloads and extracts a batch of paks. Each pak blob is downloaded whole (content-addressed) into a
-    ///     staging directory, verified, sliced into its packed files, then deleted. <paramref name="onBytes"/> is
-    ///     invoked with download deltas; <paramref name="onFilesDone"/> is invoked once per pak with the number of
-    ///     files it contributed.
+    ///     Downloads and extracts a batch of pak work items, using direct HTTP 206 Range fetches when only a small
+    ///     subset of entries in a large pak need repair/update, and whole-pak sequential staging otherwise.
     /// </summary>
-    private async Task DownloadPaksAsync(IReadOnlyCollection<PerfectWorldPakEntry> paks, string installPath,
+    private async Task DownloadPaksAsync(IReadOnlyCollection<PakWorkItem> paks, string installPath,
         Action<long> onBytes, Action<int> onFilesDone, CancellationToken token)
     {
         if (paks.Count == 0) return;
@@ -51,16 +113,82 @@ public partial class PerfectWorldGameInstaller
         {
             await Parallel.ForEachAsync(paks,
                 new ParallelOptions { MaxDegreeOfParallelism = PakDownloadParallelism, CancellationToken = token },
-                async (pak, ct) =>
+                async (work, ct) =>
                 {
-                    await DownloadAndExtractPakAsync(pak, installPath, stagingDir, ct, onBytes).ConfigureAwait(false);
-                    onFilesDone(pak.Files.Count);
+                    if (work.UseRangeFetch)
+                    {
+                        bool rangeOk = await TryExtractPakViaRangeAsync(work, installPath, ct, onBytes)
+                            .ConfigureAwait(false);
+                        if (rangeOk)
+                        {
+                            onFilesDone(work.ReportedFileCount);
+                            return;
+                        }
+
+                        SharedStatic.InstanceLogger.LogWarning(
+                            "[PerfectWorldInstaller] Direct range fetch failed for pak {Md5}; falling back to whole-pak download.",
+                            work.Pak.Md5);
+                    }
+
+                    await DownloadAndExtractPakAsync(work.Pak, installPath, stagingDir, ct, onBytes)
+                        .ConfigureAwait(false);
+                    onFilesDone(work.ReportedFileCount);
                 }).ConfigureAwait(false);
         }
         finally
         {
             TryDeleteDirectory(stagingDir);
         }
+    }
+
+    /// <summary>
+    ///     Fetches each missing entry directly from the remote pak blob via HTTP Range requests, MD5-verifies it, and
+    ///     atomically moves it into place. Returns <see langword="false"/> if any entry cannot be range-fetched so the
+    ///     caller can transparently fall back to whole-pak staging.
+    /// </summary>
+    private async Task<bool> TryExtractPakViaRangeAsync(PakWorkItem work, string installPath,
+        CancellationToken token, Action<long> onBytes)
+    {
+        string branch = Manager.EffectiveGameResBranch;
+        foreach (PerfectWorldPakFile file in work.MissingFiles.OrderBy(f => f.Offset))
+        {
+            token.ThrowIfCancellationRequested();
+
+            string destPath = PerfectWorldDownloadSpace.ResolveSafePath(installPath, file.Filename);
+            string? dir = Path.GetDirectoryName(destPath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+
+            string tempPath = destPath + ".pakrange.tmp";
+            try
+            {
+                await DownloadContentRangeAsync(
+                    branch, work.Pak.Md5, work.Pak.FileSize,
+                    file.Offset, file.Size, file.Md5, tempPath, token, onBytes).ConfigureAwait(false);
+
+                if (!await CheckMd5Async(tempPath, file.Md5, token).ConfigureAwait(false))
+                {
+                    DeleteTempFileWithIdentity(tempPath);
+                    return false;
+                }
+
+                ForceDeleteFile(destPath);
+                File.Move(tempPath, destPath);
+                ForceDeleteFile(tempPath + TempIdentitySuffix);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                DeleteTempFileWithIdentity(tempPath);
+                SharedStatic.InstanceLogger.LogWarning(
+                    "[PerfectWorldInstaller] Pak range entry '{File}' failed: {Msg}", file.Filename, ex.Message);
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /// <summary>
@@ -84,15 +212,10 @@ public partial class PerfectWorldGameInstaller
         }
         finally
         {
-            ForceDeleteFile(pakTempPath);
+            DeleteTempFileWithIdentity(pakTempPath);
         }
     }
 
-    /// <summary>
-    ///     Slices every packed file out of an already-downloaded pak blob (reading entries in ascending offset order
-    ///     so the blob is read mostly sequentially), MD5-verifies each one and atomically moves it into place.
-    ///     Packed files that are already present and correct are skipped.
-    /// </summary>
     private static async Task ExtractPakEntriesAsync(PerfectWorldPakEntry pak, string pakPath, string installPath,
         CancellationToken token)
     {
@@ -109,11 +232,11 @@ public partial class PerfectWorldGameInstaller
                 throw new IOException(
                     $"Pak entry '{file.Filename}' is out of bounds (offset={file.Offset}, size={file.Size}, pak={pakLength}).");
 
-            string destPath = Path.Combine(installPath, file.Filename.Replace('/', Path.DirectorySeparatorChar));
+            string destPath = PerfectWorldDownloadSpace.ResolveSafePath(installPath, file.Filename);
 
             if (File.Exists(destPath) && new FileInfo(destPath).Length == file.Size &&
                 await CheckMd5Async(destPath, file.Md5, token).ConfigureAwait(false))
-                continue; // already extracted and correct
+                continue;
 
             string? dir = Path.GetDirectoryName(destPath);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
@@ -142,9 +265,6 @@ public partial class PerfectWorldGameInstaller
         }
     }
 
-    /// <summary>
-    ///     Copies exactly <paramref name="count"/> bytes from <paramref name="source"/> to <paramref name="dest"/>.
-    /// </summary>
     private static async Task CopyExactAsync(Stream source, Stream dest, long count, CancellationToken token)
     {
         byte[] buffer = ArrayPool<byte>.Shared.Rent(BufferSize);

@@ -1,6 +1,7 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.IO.Compression;
 using System.Net;
@@ -30,8 +31,10 @@ public partial class PerfectWorldGameInstaller : GameInstallerBase
     private const int DownloadParallelism = 4;
     private const int VerifyParallelism = 8;
     private const int BufferSize = 1 << 20; // 1 MiB
+    private const string TempIdentitySuffix = ".identity";
 
     private readonly HttpClient _downloadHttpClient;
+    private long _lastPerFileReportTick;
 
     public PerfectWorldGameInstaller(IGameManager? gameManager) : base(gameManager)
     {
@@ -55,6 +58,9 @@ public partial class PerfectWorldGameInstaller : GameInstallerBase
     protected override async Task<long> GetGameSizeAsyncInner(GameInstallerKind gameInstallerKind,
         CancellationToken token)
     {
+        if (gameInstallerKind == GameInstallerKind.Preload)
+            return await GetPreloadSizeAsync(downloadedOnly: false, token).ConfigureAwait(false);
+
         // Return the manifest total (sum of every content-addressed file plus pak blob). This is the honest
         // installed size and, crucially, is derived from the SAME manifest as GetGameDownloadedSizeAsyncInner so
         // the host's "remaining = total - downloaded" is internally consistent and can never go negative. (The
@@ -73,43 +79,70 @@ public partial class PerfectWorldGameInstaller : GameInstallerBase
     protected override async Task<long> GetGameDownloadedSizeAsyncInner(GameInstallerKind gameInstallerKind,
         CancellationToken token)
     {
+        if (gameInstallerKind == GameInstallerKind.Preload)
+            return await GetPreloadSizeAsync(downloadedOnly: true, token).ConfigureAwait(false);
+
         string installPath = EnsureAndGetGamePath();
         ManifestBundle bundle = await GetManifestBundleAsync(token).ConfigureAwait(false);
 
         // For an update, the host displays (GetGameSize - GetGameDownloadedSize) as the amount left to transfer.
-        // The vendor ships block-level HDiffPatch deltas (lastdiff.bin), so a changed multi-GB pak only needs a
-        // small patch rather than a full re-download. Credit those savings here so the shown figure matches what
-        // StartUpdateAsync actually downloads. Without this every changed pak is costed at full size and a small
-        // incremental update looks like a tens-of-GB download. The index is best-effort: if the patch manifest is
-        // unavailable it stays null and we fall back to the plain size-only accounting.
-        Dictionary<string, Dictionary<long, long>>? patchByNewMd5 =
+        // Credit both HDiffPatch deltas (including multi-hop preload chains) and valid resumable .tmp files so the
+        // displayed download size accurately reflects what StartUpdateAsync actually transfers.
+        PerfectWorldPatchGraph? patchGraph =
             gameInstallerKind == GameInstallerKind.Update
-                ? await TryBuildPatchSavingsIndexAsync(token).ConfigureAwait(false)
+                ? await TryBuildPatchGraphAsync(token).ConfigureAwait(false)
+                : null;
+        Dictionary<string, (long Size, string Md5)>? localIndex =
+            gameInstallerKind == GameInstallerKind.Update
+                ? TryLoadLocalResListIndex(installPath)
                 : null;
 
         long downloaded = 0;
 
         foreach (PerfectWorldResEntry entry in bundle.Files)
         {
-            string localPath = Path.Combine(installPath, entry.Filename.Replace('/', Path.DirectorySeparatorChar));
+            string localPath = PerfectWorldDownloadSpace.ResolveSafePath(installPath, entry.Filename);
             if (!File.Exists(localPath))
+            {
+                downloaded += GetValidTempResumableBytes(localPath + ".tmp", entry.Md5, entry.FileSize);
                 continue;
+            }
 
             long localSize = new FileInfo(localPath).Length;
-            if (localSize == entry.FileSize)
+            if (localSize == entry.FileSize &&
+                (localIndex == null ||
+                 !localIndex.TryGetValue(entry.Filename, out var oldInfo) ||
+                 (oldInfo.Size == entry.FileSize &&
+                  oldInfo.Md5.Equals(entry.Md5, StringComparison.OrdinalIgnoreCase))))
             {
-                // Size already matches the target revision: treat as present (no hashing on the size query path).
+                // Size already matches the target revision (and local manifest, when present, agrees): treat as present.
                 downloaded += entry.FileSize;
+                continue;
             }
-            else if (patchByNewMd5 != null &&
-                     patchByNewMd5.TryGetValue(entry.Md5, out Dictionary<long, long>? byOldSize) &&
-                     byOldSize.TryGetValue(localSize, out long patchSize) &&
-                     patchSize < entry.FileSize)
+
+            if (patchGraph != null)
             {
-                // A delta turns the local (previous) revision into this file: only the patch bytes transfer, so the
-                // remainder (FileSize - patchSize) counts as already "downloaded".
-                downloaded += entry.FileSize - patchSize;
+                string? knownOldMd5 = localIndex != null &&
+                                      localIndex.TryGetValue(entry.Filename, out var prior) &&
+                                      prior.Size == localSize
+                    ? prior.Md5
+                    : null;
+
+                long? transferBytes = EstimateBestPatchTransferBytes(
+                    installPath, entry, localSize, knownOldMd5, patchGraph);
+                if (transferBytes.HasValue && transferBytes.Value < entry.FileSize)
+                {
+                    downloaded += entry.FileSize - transferBytes.Value;
+                    continue;
+                }
             }
+
+            // Full-download fallback: credit any verified preload cache or valid resumable .tmp prefix.
+            string preloadFull = GetPreloadCachePath(installPath, entry.Md5, entry.FileSize);
+            if (File.Exists(preloadFull) && new FileInfo(preloadFull).Length == entry.FileSize)
+                downloaded += entry.FileSize;
+            else
+                downloaded += GetValidTempResumableBytes(localPath + ".tmp", entry.Md5, entry.FileSize);
         }
 
         foreach (PerfectWorldPakEntry pak in bundle.Paks)
@@ -138,9 +171,7 @@ public partial class PerfectWorldGameInstaller : GameInstallerBase
     protected override Task StartPreloadAsyncInner(InstallProgressDelegate? progressDelegate,
         InstallProgressStateDelegate? progressStateDelegate, CancellationToken token)
     {
-        // No dedicated preload channel for pw_sdk titles.
-        progressStateDelegate?.Invoke(InstallProgressState.Completed);
-        return Task.CompletedTask;
+        return RunPreloadAsync(progressDelegate, progressStateDelegate, token);
     }
 
     protected override Task UninstallAsyncInner(CancellationToken token)
@@ -150,6 +181,8 @@ public partial class PerfectWorldGameInstaller : GameInstallerBase
 
         try
         {
+            PerfectWorldProcessProbe.EnsureNoGameOrLauncherRunning(installPath, Manager.Config);
+
             string clientDir = Path.Combine(installPath, Manager.Config.ContentRootDirName);
             if (Directory.Exists(clientDir)) Directory.Delete(clientDir, true);
 
@@ -158,6 +191,9 @@ public partial class PerfectWorldGameInstaller : GameInstallerBase
 
             string pakStagingDir = Path.Combine(installPath, PakStagingDirName);
             if (Directory.Exists(pakStagingDir)) Directory.Delete(pakStagingDir, true);
+
+            string preloadDir = Path.Combine(installPath, PreloadCacheRootDirName);
+            if (Directory.Exists(preloadDir)) Directory.Delete(preloadDir, true);
 
             string stateFile = Path.Combine(installPath, PerfectWorldGameManager.StateFileName);
             if (File.Exists(stateFile)) File.Delete(stateFile);
@@ -176,24 +212,33 @@ public partial class PerfectWorldGameInstaller : GameInstallerBase
     /// <summary>
     ///     Downloads a content-addressed file, trying every configured CDN root and resuming/retrying per CDN.
     /// </summary>
-    private async Task DownloadContentFileAsync(string md5, long expectedSize, string tempPath,
+    private Task DownloadContentFileAsync(string md5, long expectedSize, string tempPath,
         CancellationToken token, Action<long> onProgress)
+        => DownloadContentFileFromBranchAsync(Manager.EffectiveGameResBranch, md5, expectedSize, tempPath, token, onProgress);
+
+    /// <summary>
+    ///     Downloads a content-addressed file from an explicit resource <paramref name="branch"/> (used by both the
+    ///     active branch and preload branch).
+    /// </summary>
+    private async Task DownloadContentFileFromBranchAsync(string branch, string md5, long expectedSize,
+        string tempPath, CancellationToken token, Action<long> onProgress)
     {
         PerfectWorldGameConfig config = Manager.Config;
+        string[] cdnRoots = Manager.EffectiveGameResCdnUrls;
         Exception? lastError = null;
 
         // Bytes already credited to onProgress for THIS temp file, shared across every CDN attempt. The partial
         // temp file is intentionally kept between attempts to allow HTTP-range resume, so the reported-bytes
-        // accounting must persist with it. Otherwise a failover would re-credit the resumed prefix (its on-disk
-        // bytes get reported again as "resume" progress) and inflate the mid-download progress reading.
+        // accounting must persist with it.
         StrongBox<long> reported = new(0);
 
-        for (int cdnIndex = 0; cdnIndex < config.GameResCdnUrls.Length; cdnIndex++)
+        for (int cdnIndex = 0; cdnIndex < cdnRoots.Length; cdnIndex++)
         {
-            string url = config.BuildContentUrl(config.GameResCdnUrls[cdnIndex], Manager.EffectiveGameResBranch, md5, expectedSize);
+            string url = config.BuildContentUrl(cdnRoots[cdnIndex], branch, md5, expectedSize);
             try
             {
-                await DownloadFileAsync(url, tempPath, expectedSize, token, onProgress, reported).ConfigureAwait(false);
+                await DownloadFileAsync(url, tempPath, expectedSize, md5, token, onProgress, reported)
+                    .ConfigureAwait(false);
                 return;
             }
             catch (Exception ex) when (!(ex is OperationCanceledException && token.IsCancellationRequested))
@@ -208,15 +253,47 @@ public partial class PerfectWorldGameInstaller : GameInstallerBase
     }
 
     /// <summary>
-    ///     Downloads a single URL to <paramref name="tempPath"/> with HTTP range resume and retry.
+    ///     Downloads a specific byte slice [<paramref name="rangeStart"/>, <paramref name="rangeStart"/> +
+    ///     <paramref name="rangeLength"/> - 1] of a content-addressed Pak blob directly to <paramref name="tempPath"/>
+    ///     using HTTP Range requests with strict 206 Content-Range validation, identity-guarded resume and host
+    ///     speed limiting.
     /// </summary>
-    /// <param name="reportedState">
-    ///     Running total of bytes already credited to <paramref name="onProgress"/> for this temp file. Pass a
-    ///     shared box across CDN failover so a resumed partial file is credited once; when <see langword="null"/>
-    ///     the accounting is local to this call.
-    /// </param>
-    private async Task DownloadFileAsync(string url, string tempPath, long expectedSize, CancellationToken token,
-        Action<long> onProgress, StrongBox<long>? reportedState = null)
+    private async Task DownloadContentRangeAsync(string branch, string pakMd5, long pakSize,
+        long rangeStart, long rangeLength, string expectedEntryMd5, string tempPath,
+        CancellationToken token, Action<long> onProgress)
+    {
+        PerfectWorldGameConfig config = Manager.Config;
+        string[] cdnRoots = Manager.EffectiveGameResCdnUrls;
+        Exception? lastError = null;
+        StrongBox<long> reported = new(0);
+
+        for (int cdnIndex = 0; cdnIndex < cdnRoots.Length; cdnIndex++)
+        {
+            string url = config.BuildContentUrl(cdnRoots[cdnIndex], branch, pakMd5, pakSize);
+            try
+            {
+                await DownloadRangeFileAsync(url, tempPath, rangeStart, rangeLength, expectedEntryMd5,
+                    token, onProgress, reported).ConfigureAwait(false);
+                return;
+            }
+            catch (Exception ex) when (!(ex is OperationCanceledException && token.IsCancellationRequested))
+            {
+                lastError = ex;
+                SharedStatic.InstanceLogger.LogWarning(
+                    "[PerfectWorldInstaller] CDN #{Index} range fetch failed for pak {PakMd5}@{Offset}: {Msg}",
+                    cdnIndex, pakMd5, rangeStart, ex.Message);
+            }
+        }
+
+        throw new IOException($"All CDNs failed for pak range {pakMd5}@{rangeStart}+{rangeLength}.", lastError);
+    }
+
+    /// <summary>
+    ///     Downloads a single URL to <paramref name="tempPath"/> with identity-guarded HTTP Range resume, strict 206
+    ///     header validation, host speed limiting, per-file progress reporting and retry.
+    /// </summary>
+    private async Task DownloadFileAsync(string url, string tempPath, long expectedSize, string expectedIdentityMd5,
+        CancellationToken token, Action<long> onProgress, StrongBox<long>? reportedState = null)
     {
         const int maxRetries = 3;
         StrongBox<long> reported = reportedState ?? new StrongBox<long>(0);
@@ -225,6 +302,8 @@ public partial class PerfectWorldGameInstaller : GameInstallerBase
         {
             try
             {
+                PrepareTempFileIdentity(tempPath, expectedIdentityMd5, expectedSize);
+
                 long existingLength = 0;
                 if (File.Exists(tempPath))
                 {
@@ -243,46 +322,75 @@ public partial class PerfectWorldGameInstaller : GameInstallerBase
                     reported.Value += diff;
                 }
 
+                ReportPerFileProgress(existingLength, expectedSize, force: existingLength == expectedSize);
                 if (existingLength == expectedSize) return;
 
                 using var request = new HttpRequestMessage(HttpMethod.Get, url);
                 if (existingLength > 0)
-                    request.Headers.Range = new RangeHeaderValue(existingLength, null);
+                    request.Headers.Range = new RangeHeaderValue(existingLength, expectedSize - 1);
 
                 using HttpResponseMessage response = await _downloadHttpClient
                     .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
 
-                if (existingLength > 0 && response.StatusCode != HttpStatusCode.PartialContent)
+                if (existingLength > 0)
                 {
-                    ForceDeleteFile(tempPath);
-                    if (reported.Value > 0)
+                    if (response.StatusCode == HttpStatusCode.PartialContent)
                     {
-                        onProgress(-reported.Value);
-                        reported.Value = 0;
+                        ValidatePartialRangeResponse(response, existingLength, expectedSize - 1);
                     }
-                    existingLength = 0;
+                    else if (response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable)
+                    {
+                        DeleteTempFileWithIdentity(tempPath);
+                        if (reported.Value > 0)
+                        {
+                            onProgress(-reported.Value);
+                            reported.Value = 0;
+                        }
+                        throw new IOException("Server returned 416 Range Not Satisfiable; restarting from byte 0.");
+                    }
+                    else
+                    {
+                        // Server ignored Range and returned a full body: reset temp file & progress accounting.
+                        response.EnsureSuccessStatusCode();
+                        ForceDeleteFile(tempPath);
+                        if (reported.Value > 0)
+                        {
+                            onProgress(-reported.Value);
+                            reported.Value = 0;
+                        }
+                        existingLength = 0;
+                    }
                 }
-
-                response.EnsureSuccessStatusCode();
+                else
+                {
+                    response.EnsureSuccessStatusCode();
+                }
 
                 await using Stream stream = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
                 await using var fs = new FileStream(tempPath,
                     existingLength > 0 ? FileMode.Append : FileMode.Create,
-                    FileAccess.Write, FileShare.None, BufferSize, true);
+                    FileAccess.Write, FileShare.None, BufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
 
                 byte[] buffer = ArrayPool<byte>.Shared.Rent(BufferSize);
+                nint speedLimiterContext = SpeedLimiterService.CreateServiceContext();
                 try
                 {
+                    long written = existingLength;
                     int read;
                     while ((read = await stream.ReadAsync(buffer, token).ConfigureAwait(false)) > 0)
                     {
                         await fs.WriteAsync(buffer.AsMemory(0, read), token).ConfigureAwait(false);
+                        written += read;
                         onProgress(read);
                         reported.Value += read;
+                        ReportPerFileProgress(written, expectedSize, force: written == expectedSize);
+                        await SpeedLimiterService.AddBytesOrWaitAsync(speedLimiterContext, read, token)
+                            .ConfigureAwait(false);
                     }
                 }
                 finally
                 {
+                    SpeedLimiterService.FreeServiceContext(speedLimiterContext);
                     ArrayPool<byte>.Shared.Return(buffer);
                 }
 
@@ -291,12 +399,221 @@ public partial class PerfectWorldGameInstaller : GameInstallerBase
                 if (fs.Length != expectedSize)
                     throw new IOException($"Size mismatch. Expected {expectedSize}, got {fs.Length}.");
 
+                ReportPerFileProgress(expectedSize, expectedSize, force: true);
                 return;
             }
-            catch (Exception) when (attempt < maxRetries)
+            catch (Exception ex) when (attempt < maxRetries && !(ex is OperationCanceledException && token.IsCancellationRequested))
             {
-                await Task.Delay(1000, token).ConfigureAwait(false);
+                await Task.Delay(1000 * attempt, token).ConfigureAwait(false);
             }
+        }
+    }
+
+    /// <summary>
+    ///     Downloads an exact sub-range of a remote blob to <paramref name="tempPath"/>. Strictly requires HTTP 206
+    ///     with matching <c>Content-Range</c> and <c>Content-Length</c>.
+    /// </summary>
+    private async Task DownloadRangeFileAsync(string url, string tempPath, long rangeStart, long rangeLength,
+        string expectedIdentityMd5, CancellationToken token, Action<long> onProgress, StrongBox<long>? reportedState = null)
+    {
+        const int maxRetries = 3;
+        StrongBox<long> reported = reportedState ?? new StrongBox<long>(0);
+
+        for (int attempt = 1; attempt <= maxRetries; attempt++)
+        {
+            try
+            {
+                PrepareTempFileIdentity(tempPath, expectedIdentityMd5, rangeLength);
+
+                long existingLength = 0;
+                if (File.Exists(tempPath))
+                {
+                    existingLength = new FileInfo(tempPath).Length;
+                    if (existingLength > rangeLength)
+                    {
+                        ForceDeleteFile(tempPath);
+                        existingLength = 0;
+                    }
+                }
+
+                long diff = existingLength - reported.Value;
+                if (diff != 0)
+                {
+                    onProgress(diff);
+                    reported.Value += diff;
+                }
+
+                if (existingLength == rangeLength) return;
+
+                long actualStart = rangeStart + existingLength;
+                long actualEnd = rangeStart + rangeLength - 1;
+
+                using var request = new HttpRequestMessage(HttpMethod.Get, url);
+                request.Headers.Range = new RangeHeaderValue(actualStart, actualEnd);
+
+                using HttpResponseMessage response = await _downloadHttpClient
+                    .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
+
+                ValidatePartialRangeResponse(response, actualStart, actualEnd);
+
+                await using Stream stream = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
+                await using var fs = new FileStream(tempPath,
+                    existingLength > 0 ? FileMode.Append : FileMode.Create,
+                    FileAccess.Write, FileShare.None, BufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
+
+                byte[] buffer = ArrayPool<byte>.Shared.Rent(BufferSize);
+                nint speedLimiterContext = SpeedLimiterService.CreateServiceContext();
+                try
+                {
+                    long written = existingLength;
+                    int read;
+                    while ((read = await stream.ReadAsync(buffer, token).ConfigureAwait(false)) > 0)
+                    {
+                        await fs.WriteAsync(buffer.AsMemory(0, read), token).ConfigureAwait(false);
+                        written += read;
+                        onProgress(read);
+                        reported.Value += read;
+                        ReportPerFileProgress(written, rangeLength, force: written == rangeLength);
+                        await SpeedLimiterService.AddBytesOrWaitAsync(speedLimiterContext, read, token)
+                            .ConfigureAwait(false);
+                    }
+                }
+                finally
+                {
+                    SpeedLimiterService.FreeServiceContext(speedLimiterContext);
+                    ArrayPool<byte>.Shared.Return(buffer);
+                }
+
+                await fs.FlushAsync(token).ConfigureAwait(false);
+                if (fs.Length != rangeLength)
+                    throw new IOException($"Range size mismatch. Expected {rangeLength}, got {fs.Length}.");
+
+                return;
+            }
+            catch (Exception ex) when (attempt < maxRetries && !(ex is OperationCanceledException && token.IsCancellationRequested))
+            {
+                await Task.Delay(1000 * attempt, token).ConfigureAwait(false);
+            }
+        }
+    }
+
+    internal static void ValidatePartialRangeResponse(HttpResponseMessage response, long expectedFrom, long expectedTo)
+    {
+        response.EnsureSuccessStatusCode();
+        ContentRangeHeaderValue? range = response.Content.Headers.ContentRange;
+        if (response.StatusCode != HttpStatusCode.PartialContent ||
+            range?.From != expectedFrom ||
+            (expectedTo >= expectedFrom && range.To != expectedTo))
+        {
+            throw new InvalidDataException(
+                $"CDN did not return the requested byte range {expectedFrom}-{expectedTo} (status={(int)response.StatusCode}, content-range={range}).");
+        }
+
+        if (expectedTo >= expectedFrom &&
+            response.Content.Headers.ContentLength is { } contentLength &&
+            contentLength != expectedTo - expectedFrom + 1)
+        {
+            throw new InvalidDataException(
+                $"CDN Content-Length ({contentLength}) does not match requested byte range length ({expectedTo - expectedFrom + 1}).");
+        }
+    }
+
+    internal static string BuildTempIdentity(string expectedMd5, long expectedSize) =>
+        expectedMd5.ToLowerInvariant() + ":" + expectedSize.ToString(CultureInfo.InvariantCulture);
+
+    internal static void PrepareTempFileIdentity(string tempPath, string expectedMd5, long expectedSize)
+    {
+        string? dir = Path.GetDirectoryName(tempPath);
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+
+        string idPath = tempPath + TempIdentitySuffix;
+        string expected = BuildTempIdentity(expectedMd5, expectedSize);
+
+        if (File.Exists(tempPath))
+        {
+            bool valid = false;
+            try
+            {
+                valid = File.Exists(idPath) &&
+                        string.Equals(File.ReadAllText(idPath).Trim(), expected, StringComparison.Ordinal) &&
+                        new FileInfo(tempPath).Length <= expectedSize;
+            }
+            catch
+            {
+                valid = false;
+            }
+
+            if (!valid) ForceDeleteFile(tempPath);
+        }
+
+        File.WriteAllText(idPath, expected);
+    }
+
+    internal static long GetValidTempResumableBytes(string tempPath, string expectedMd5, long expectedSize)
+    {
+        if (expectedSize <= 0 || !File.Exists(tempPath)) return 0;
+        string idPath = tempPath + TempIdentitySuffix;
+        if (!File.Exists(idPath)) return 0;
+
+        try
+        {
+            string expected = BuildTempIdentity(expectedMd5, expectedSize);
+            if (!string.Equals(File.ReadAllText(idPath).Trim(), expected, StringComparison.Ordinal))
+                return 0;
+
+            long len = new FileInfo(tempPath).Length;
+            return len <= expectedSize ? len : 0;
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
+    internal static void DeleteTempFileWithIdentity(string tempPath)
+    {
+        ForceDeleteFile(tempPath);
+        ForceDeleteFile(tempPath + TempIdentitySuffix);
+    }
+
+    internal void ReportPerFileProgress(long doneBytes, long totalBytes, bool force = false)
+    {
+        if (totalBytes <= 0) return;
+
+        long now = Environment.TickCount64;
+        long previous = Volatile.Read(ref _lastPerFileReportTick);
+        if (!force && now - previous < 100) return;
+        Volatile.Write(ref _lastPerFileReportTick, now);
+
+        try
+        {
+            SharedStaticV1Ext.InvokePerFileProgress(Math.Clamp(doneBytes, 0, totalBytes), totalBytes);
+        }
+        catch
+        {
+            // Host might not have registered a per-file progress callback (e.g. older builds or unit harnesses).
+        }
+    }
+
+    internal static bool IsHexMd5(string? value)
+    {
+        if (string.IsNullOrEmpty(value) || value.Length != 32) return false;
+        foreach (char c in value)
+            if (!char.IsAsciiHexDigit(c)) return false;
+        return true;
+    }
+
+    internal static void ValidateManifestHash(byte[] decryptedXmlBytes, string? expectedMd5, string manifestLabel)
+    {
+        if (string.IsNullOrWhiteSpace(expectedMd5)) return;
+        if (!IsHexMd5(expectedMd5))
+            throw new InvalidDataException($"Invalid expected MD5 for {manifestLabel}: '{expectedMd5}'.");
+
+        string actual = Convert.ToHexStringLower(MD5.HashData(decryptedXmlBytes));
+        if (!actual.Equals(expectedMd5, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidDataException(
+                $"{manifestLabel} MD5 mismatch against config.xml anchor. Expected {expectedMd5}, got {actual}.");
         }
     }
 

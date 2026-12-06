@@ -87,10 +87,10 @@ jobs:
           submodules: recursive
           ref: ${{ github.ref }}
 
-      - name: Setup .NET 10.0
+      - name: Setup .NET 11.0
         uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: 10.0.x
+          dotnet-version: 11.0.x
 
       # The NoReflection publish profiles must be paired with their matching
       # build configuration (they define USELIGHTWEIGHTJSONPARSER). This mirrors
@@ -127,7 +127,7 @@ jobs:
           --configuration ${{ steps.cfg.outputs.configuration }}
           --runtime win-x64
           /p:PublishProfile=${{ github.event.inputs.publish_profile }}
-          /p:Version=${{ github.event.inputs.version }}
+          /p:PluginVersion=${{ github.event.inputs.version }}
           -o ./publish_output
 
       # Mirror CompileAOTAndShip.bat's :RemovePDBIfNotDebug step: drop the PDBs from
@@ -154,8 +154,27 @@ jobs:
       # Indexer.exe (committed at the repo root) reads the published plugin,
       # writes manifest.json, Brotli-compresses every asset and packs the
       # release zip inside ./publish_output.
-      - name: Run Indexer (manifest + .br + release zip)
+      - name: Run Indexer (manifest + release zip)
         run: .\Indexer.exe .\publish_output
+
+      - name: Run Package Content & PE32+ NativeAOT Gate
+        shell: pwsh
+        run: |
+          $gateParams = @{
+            PublishDir            = './publish_output'
+            Game                  = '${{ matrix.game }}'
+            ExpectedPluginVersion = '${{ github.event.inputs.version }}'
+            AllowSymbols          = ('${{ steps.cfg.outputs.remove_symbols }}' -eq 'false')
+          }
+          & ./scripts/Test-PerfectWorldPackage.ps1 @gateParams
+
+      - name: Run Native COM ABI Smoke Test
+        shell: pwsh
+        run: >
+          ./scripts/Test-PerfectWorldNativePlugin.ps1
+          -DllPath ./publish_output/${{ matrix.game }}.dll
+          -Game ${{ matrix.game }}
+          -ExpectedPluginVersion ${{ github.event.inputs.version }}
 
       - name: List produced artifacts
         shell: pwsh

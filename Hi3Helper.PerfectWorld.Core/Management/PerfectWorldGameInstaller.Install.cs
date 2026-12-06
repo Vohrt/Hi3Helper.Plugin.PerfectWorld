@@ -18,6 +18,7 @@ namespace Hi3Helper.PerfectWorld.Core.Management;
 public partial class PerfectWorldGameInstaller
 {
     private const int ProgressThrottleMs = 500;
+    private static readonly TimeSpan ManifestRequestTimeout = TimeSpan.FromSeconds(15);
 
     /// <summary>Sub-directory (under the install root) used to stage downloaded pak blobs before extraction.</summary>
     private const string PakStagingDirName = ".perfectworld_pak_cache";
@@ -32,11 +33,13 @@ public partial class PerfectWorldGameInstaller
     internal sealed record ManifestBundle(List<PerfectWorldResEntry> Files, List<PerfectWorldPakEntry> Paks);
 
     private ManifestBundle? _cachedManifest;
-    private string? _cachedManifestVersion;
+    private string? _cachedManifestKey;
 
-    // The raw decoded catalog XML (ResList.bin) for the cached manifest version. Retained so the finalized
-    // patcher-state writer can copy the large files' <Block> checksums without re-fetching/decoding the catalog.
+    // The raw decoded catalog XML (ResList.bin) and optional bundled lastdiff.bin for the cached manifest version.
     private string? _cachedCatalogXml;
+    private string? _cachedCatalogKey;
+    private byte[]? _cachedBundledLastDiffBin;
+    private string? _cachedBundledLastDiffKey;
 
     /// <summary>Serialises manifest (re)fetches so concurrent callers don't each download+decode the same bundle.</summary>
     private readonly SemaphoreSlim _manifestLock = new(1, 1);
@@ -45,64 +48,75 @@ public partial class PerfectWorldGameInstaller
     private InstallProgress _progress;
     private long _lastReportTick;
 
-    // The active install phase and its status delegate, captured when the download/patch phase begins. Every
-    // progress report re-invokes this state delegate so the host rebuilds its on-ring "X / Y" file-count label with
-    // the current count. Older Collapse builds only (re)build that label inside their status callback — which is
-    // driven by the state delegate — so without re-asserting the state on each report the count would freeze at the
-    // value captured when the phase began (a fresh install would sit at "0 / N" for the whole download).
     private InstallProgressStateDelegate? _activeStateDelegate;
     private InstallProgressState _activeReportState;
 
     /// <summary>
-    ///     Fetches and decodes the <c>ResList</c> manifest for the current remote resource version (cached),
-    ///     returning both the directly content-addressed <c>&lt;Res&gt;</c> files and the packed <c>&lt;Pak&gt;</c>
-    ///     archives that bundle the remaining (small) files.
+    ///     Combines static preset keep markers, user-selected voice packs from <see cref="PerfectWorldGameSettingsStore"/>,
+    ///     and any voice packs already installed on disk so updates preserve and delta-patch installed voices without
+    ///     breaking zero-voice fresh installs.
     /// </summary>
-    private async Task<ManifestBundle> GetManifestBundleAsync(CancellationToken token, bool forceRefresh = false)
+    internal string[] ResolveEffectiveDeferredKeepMarkers(string? installPath)
+    {
+        PerfectWorldGameConfig config = Manager.Config;
+        if (config.DeferredContentPathMarkers.Length == 0)
+            return [];
+
+        var markers = new HashSet<string>(config.DeferredContentKeepMarkers, StringComparer.OrdinalIgnoreCase);
+
+        PerfectWorldSettingsSnapshot settings = PerfectWorldGameSettingsStore.GetFor(config).GetSnapshot();
+        foreach (string tag in settings.KeepVoiceTags)
+            if (!string.IsNullOrWhiteSpace(tag))
+                markers.Add(tag.Trim());
+
+        if (!string.IsNullOrWhiteSpace(installPath))
+        {
+            foreach (string installedTag in PerfectWorldPatcherState.ReadInstalledVoiceTags(installPath, config))
+                markers.Add(installedTag);
+        }
+
+        return markers.OrderBy(m => m, StringComparer.OrdinalIgnoreCase).ToArray();
+    }
+
+    /// <summary>
+    ///     Fetches and decodes the <c>ResList</c> manifest for the current remote resource version (cached),
+    ///     validating its decrypted bytes against <c>config.xml</c>'s <c>listHash</c> anchor and dynamically
+    ///     preserving installed/configured voice packs.
+    /// </summary>
+    internal async Task<ManifestBundle> GetManifestBundleAsync(CancellationToken token, bool forceRefresh = false)
     {
         PerfectWorldRemoteConfig? remote = await Manager.GetRemoteConfigAsync(forceRefresh, token).ConfigureAwait(false);
         if (remote == null || string.IsNullOrEmpty(remote.ResVersion))
             throw new IOException("Unable to obtain remote config.xml for manifest.");
 
-        // Fast path: return the published cache without taking the lock when it already matches.
-        if (!forceRefresh && _cachedManifest is { } fast && _cachedManifestVersion == remote.ResVersion)
+        GameManager.GetGamePath(out string? installPath);
+        string branch = Manager.EffectiveGameResBranch;
+        string[] keepMarkers = ResolveEffectiveDeferredKeepMarkers(installPath);
+        string cacheKey = $"{branch}|{remote.ResVersion}|{string.Join(',', keepMarkers)}";
+
+        if (!forceRefresh && _cachedManifest is { } fast && _cachedManifestKey == cacheKey)
             return fast;
 
         await _manifestLock.WaitAsync(token).ConfigureAwait(false);
         try
         {
-            // Re-check under the lock: a concurrent caller may have populated the cache while we waited.
-            if (!forceRefresh && _cachedManifest is { } cached && _cachedManifestVersion == remote.ResVersion)
+            if (!forceRefresh && _cachedManifest is { } cached && _cachedManifestKey == cacheKey)
                 return cached;
 
-            PerfectWorldGameConfig config = Manager.Config;
-            byte[] zipBytes = await DownloadBytesWithFallbackAsync(
-                cdn => config.BuildResListZipUrl(cdn, Manager.EffectiveGameResBranch, remote.ResVersion), token).ConfigureAwait(false);
+            (ManifestBundle bundle, string xml, byte[]? bundledLastDiff) =
+                await FetchAndDecodeManifestForBranchAsync(branch, remote, keepMarkers, token).ConfigureAwait(false);
 
-            byte[] resListBin = ExtractZipEntry(zipBytes, "ResList.bin");
-            string xml = PatcherXml0.DecodeToXml(resListBin, config.AppId);
-            List<PerfectWorldResEntry> files = PerfectWorldManifest.ParseResList(xml);
-            List<PerfectWorldPakEntry> paks = PerfectWorldManifest.ParsePackages(xml);
-
-            // Drop content the game client fetches on demand (configured per game via DeferredContentPathMarkers). For
-            // 异环/NTE this removes every per-language voice pack under Content/TagPatchPaks/: the plugin ships only the
-            // base game (DeferredContentKeepMarkers is empty, so no voice is kept) and the in-game updater downloads the
-            // voice matching the current system language on demand. Filtering here keeps the size query, install and
-            // update paths mutually consistent because all of them read the manifest exclusively through this (cached)
-            // method.
-            ManifestBundle bundle = ApplyDeferredContentFilter(
-                files, paks, config.DeferredContentPathMarkers, config.DeferredContentKeepMarkers);
-
-            long packedCount = 0;
-            foreach (PerfectWorldPakEntry pak in bundle.Paks) packedCount += pak.Files.Count;
-
-            SharedStatic.InstanceLogger.LogInformation(
-                "[PerfectWorldInstaller] Manifest {Version}: {Res} direct files + {Paks} paks ({Packed} packed files) = {Total} total.",
-                remote.ResVersion, bundle.Files.Count, bundle.Paks.Count, packedCount, bundle.Files.Count + packedCount);
-
+            string versionKey = $"{branch}|{remote.ResVersion}";
             _cachedManifest = bundle;
-            _cachedManifestVersion = remote.ResVersion;
+            _cachedManifestKey = cacheKey;
             _cachedCatalogXml = xml;
+            _cachedCatalogKey = versionKey;
+            if (bundledLastDiff != null)
+            {
+                _cachedBundledLastDiffBin = bundledLastDiff;
+                _cachedBundledLastDiffKey = versionKey;
+            }
+
             return bundle;
         }
         finally
@@ -112,15 +126,42 @@ public partial class PerfectWorldGameInstaller
     }
 
     /// <summary>
-    ///     Removes manifest content the game client itself downloads on demand, so the plugin does not fetch it at
-    ///     install time. Driven by <see cref="PerfectWorldGameConfig.DeferredContentPathMarkers"/> together with the
-    ///     optional <see cref="PerfectWorldGameConfig.DeferredContentKeepMarkers"/> exceptions: for 异环/NTE it drops
-    ///     every per-language voice pack under <c>Content/TagPatchPaks/</c> (no keep exceptions), leaving the in-game
-    ///     updater to download the voice matching the current system language. A directly-addressed <c>&lt;Res&gt;</c>
-    ///     file is dropped when its path is deferred (matches a marker and no keep exception); a packed
-    ///     <c>&lt;Pak&gt;</c> archive is dropped only when <em>every</em> file it bundles is deferred, because a pak
-    ///     blob is downloaded whole and sliced, so a pak mixing deferred and required entries must be kept.
+    ///     Downloads, decrypts, hash-anchors (<c>listHash</c>), parses, and filters <c>ResList.bin.zip</c> for an
+    ///     explicit <paramref name="branch"/> and <paramref name="remote"/> config. Also extracts any bundled
+    ///     <c>lastdiff.bin</c> contained in the same zip archive.
     /// </summary>
+    internal async Task<(ManifestBundle Bundle, string CatalogXml, byte[]? BundledLastDiffBin)>
+        FetchAndDecodeManifestForBranchAsync(string branch, PerfectWorldRemoteConfig remote,
+            string[] effectiveKeepMarkers, CancellationToken token)
+    {
+        PerfectWorldGameConfig config = Manager.Config;
+        byte[] zipBytes = await DownloadBytesWithFallbackAsync(
+            cdn => config.BuildResListZipUrl(cdn, branch, remote.ResVersion), token).ConfigureAwait(false);
+
+        byte[] resListBin = ExtractZipEntry(zipBytes, "ResList.bin");
+        byte[]? bundledLastDiff = TryExtractZipEntry(zipBytes, "lastdiff.bin");
+
+        byte[] xmlBytes = PatcherXml0.DecodeToBytes(resListBin, config.AppId);
+        ValidateManifestHash(xmlBytes, remote.ListHash, $"ResList.bin ({branch}/{remote.ResVersion})");
+        string xml = Encoding.UTF8.GetString(xmlBytes);
+
+        List<PerfectWorldResEntry> files = PerfectWorldManifest.ParseResList(xml);
+        List<PerfectWorldPakEntry> paks = PerfectWorldManifest.ParsePackages(xml);
+
+        ManifestBundle bundle = ApplyDeferredContentFilter(
+            files, paks, config.DeferredContentPathMarkers, effectiveKeepMarkers);
+
+        long packedCount = 0;
+        foreach (PerfectWorldPakEntry pak in bundle.Paks) packedCount += pak.Files.Count;
+
+        SharedStatic.InstanceLogger.LogInformation(
+            "[PerfectWorldInstaller] Manifest {Branch}/{Version} (keep=[{Keep}]): {Res} direct files + {Paks} paks ({Packed} packed files) = {Total} total.",
+            branch, remote.ResVersion, string.Join(',', effectiveKeepMarkers),
+            bundle.Files.Count, bundle.Paks.Count, packedCount, bundle.Files.Count + packedCount);
+
+        return (bundle, xml, bundledLastDiff);
+    }
+
     private static ManifestBundle ApplyDeferredContentFilter(List<PerfectWorldResEntry> files,
         List<PerfectWorldPakEntry> paks, string[] markers, string[] keepMarkers)
     {
@@ -162,7 +203,7 @@ public partial class PerfectWorldGameInstaller
         int droppedPaks = paks.Count - keptPaks.Count;
         if (droppedFiles > 0 || droppedPaks > 0)
             SharedStatic.InstanceLogger.LogInformation(
-                "[PerfectWorldInstaller] Deferred {GB:0.00} GB of on-demand content ({Files} files + {Paks} paks) the game downloads itself (e.g. per-language voice).",
+                "[PerfectWorldInstaller] Deferred {GB:0.00} GB of on-demand content ({Files} files + {Paks} paks).",
                 deferredBytes / (1024.0 * 1024 * 1024), droppedFiles, droppedPaks);
 
         return new ManifestBundle(keptFiles, keptPaks);
@@ -170,13 +211,16 @@ public partial class PerfectWorldGameInstaller
 
     /// <summary>
     ///     Brings the local install into exact agreement with the newest manifest: missing/mismatched files are
-    ///     (re)downloaded from the content-addressed CDN and verified by MD5. Both directly addressed
-    ///     <c>&lt;Res&gt;</c> files and the many small files packed inside <c>&lt;Pak&gt;</c> archives are handled.
+    ///     (re)downloaded from the content-addressed CDN and verified by MD5. Protected by cross-process directory
+    ///     locking, running-process checks, and disk-space pre-flight planning.
     /// </summary>
-    private async Task ReconcileToManifestAsync(InstallProgressDelegate? progressDelegate,
-        InstallProgressStateDelegate? progressStateDelegate, bool verifyHash, CancellationToken token)
+    internal async Task ReconcileToManifestAsync(InstallProgressDelegate? progressDelegate,
+        InstallProgressStateDelegate? progressStateDelegate, bool verifyHash, CancellationToken token,
+        bool lockHeld = false, HashSet<string>? targetFilterPaths = null, bool includeLauncher = true)
     {
         string installPath = EnsureAndGetGamePath();
+        using FileStream? dirLock = lockHeld ? null : PerfectWorldDownloadSpace.AcquireDirectoryLock(installPath);
+        PerfectWorldProcessProbe.EnsureNoGameOrLauncherRunning(installPath, Manager.Config);
 
         // --- Preparing: obtain remote config + manifest -------------------------------------------------
         progressStateDelegate?.Invoke(InstallProgressState.Preparing);
@@ -186,19 +230,21 @@ public partial class PerfectWorldGameInstaller
             throw new IOException("Unable to obtain remote config.xml.");
 
         ManifestBundle bundle = await GetManifestBundleAsync(token, forceRefresh: true).ConfigureAwait(false);
-        List<PerfectWorldResEntry> manifest = bundle.Files;
-        List<PerfectWorldPakEntry> paks = bundle.Paks;
-        if (manifest.Count == 0 && paks.Count == 0)
+        List<PerfectWorldResEntry> manifest = targetFilterPaths == null
+            ? bundle.Files
+            : bundle.Files.Where(f => targetFilterPaths.Contains(f.Filename)).ToList();
+        List<PerfectWorldPakEntry> paks = targetFilterPaths == null
+            ? bundle.Paks
+            : bundle.Paks.Where(p => p.Files.Any(f => targetFilterPaths.Contains(f.Filename))).ToList();
+        if (bundle.Files.Count == 0 && bundle.Paks.Count == 0)
             throw new IOException("Manifest contained no file entries.");
 
         // --- Verify: decide which files/paks need downloading -------------------------------------------
-        // Fetch the launcher self-update manifest up-front so the verify total (game files + packed pak files +
-        // launcher files) is fixed before verification begins; this lets the host's "Verifying: X / Y" count run
-        // live against a stable total as each file is checked, instead of sitting frozen for the whole phase.
-        PerfectWorldLauncherManifest launcherManifest =
-            await GetLauncherManifestAsync(token).ConfigureAwait(false);
+        PerfectWorldLauncherManifest? launcherManifest = includeLauncher
+            ? await GetLauncherManifestAsync(token).ConfigureAwait(false)
+            : null;
 
-        int verifyTotalCount = manifest.Count + paks.Sum(p => p.Files.Count) + launcherManifest.Files.Count;
+        int verifyTotalCount = manifest.Count + paks.Sum(p => p.Files.Count) + (launcherManifest?.Files.Count ?? 0);
         BeginVerifyPhase(verifyTotalCount, progressDelegate, progressStateDelegate);
 
         int verifiedCount = 0;
@@ -206,7 +252,7 @@ public partial class PerfectWorldGameInstaller
             ReportProgress(0, Interlocked.Add(ref verifiedCount, delta), progressDelegate, force: false);
 
         var toDownload = new ConcurrentBag<PerfectWorldResEntry>();
-        var paksToDownload = new ConcurrentBag<PerfectWorldPakEntry>();
+        var pakWorkItems = new ConcurrentBag<PakWorkItem>();
         long existingBytes = 0;
         int existingCount = 0;
 
@@ -214,8 +260,7 @@ public partial class PerfectWorldGameInstaller
             new ParallelOptions { MaxDegreeOfParallelism = VerifyParallelism, CancellationToken = token },
             async (entry, ct) =>
             {
-                string localPath = Path.Combine(installPath,
-                    entry.Filename.Replace('/', Path.DirectorySeparatorChar));
+                string localPath = PerfectWorldDownloadSpace.ResolveSafePath(installPath, entry.Filename);
 
                 bool ok;
                 if (!File.Exists(localPath))
@@ -225,7 +270,7 @@ public partial class PerfectWorldGameInstaller
                 else if (verifyHash)
                     ok = await CheckMd5Async(localPath, entry.Md5, ct).ConfigureAwait(false);
                 else
-                    ok = true; // fresh install: trust a size match to avoid hashing tens of GB
+                    ok = true;
 
                 if (ok)
                 {
@@ -244,33 +289,73 @@ public partial class PerfectWorldGameInstaller
             new ParallelOptions { MaxDegreeOfParallelism = VerifyParallelism, CancellationToken = token },
             async (pak, ct) =>
             {
-                if (await IsPakCompleteAsync(pak, installPath, verifyHash, ct).ConfigureAwait(false))
+                List<PerfectWorldPakFile> missing =
+                    await GetMissingPakEntriesAsync(pak, installPath, verifyHash, ct, targetFilterPaths)
+                        .ConfigureAwait(false);
+                if (missing.Count == 0)
                 {
                     Interlocked.Add(ref existingBytes, pak.FileSize);
                     Interlocked.Add(ref existingCount, pak.Files.Count);
                 }
                 else
                 {
-                    paksToDownload.Add(pak);
+                    PakWorkItem work = CreatePakWorkItem(pak, missing);
+                    pakWorkItems.Add(work);
+                    int alreadyPresentFiles = pak.Files.Count - missing.Count;
+                    if (work.UseRangeFetch)
+                    {
+                        Interlocked.Add(ref existingBytes, Math.Max(0, pak.FileSize - work.PlannedTransferBytes));
+                        Interlocked.Add(ref existingCount, alreadyPresentFiles);
+                    }
                 }
 
                 ReportVerified(pak.Files.Count);
             }).ConfigureAwait(false);
 
-        // The vendor launcher (NTELauncher\) is required at runtime: it hosts the account-login UI and drives the
-        // game process, so it is installed alongside the game itself. Classify its files here so their bytes/count
-        // fold into the same progress totals as the game download.
-        LauncherPlan launcherPlan = await PrepareLauncherPlanAsync(installPath, token,
-            launcherManifest, () => ReportVerified(1)).ConfigureAwait(false);
-        existingBytes += launcherPlan.ExistingZipBytes;
-        existingCount += launcherPlan.ExistingCount;
+        LauncherPlan? launcherPlan = launcherManifest != null
+            ? await PrepareLauncherPlanAsync(installPath, token, launcherManifest, () => ReportVerified(1))
+                .ConfigureAwait(false)
+            : null;
+        if (launcherPlan != null)
+        {
+            existingBytes += launcherPlan.ExistingZipBytes;
+            existingCount += launcherPlan.ExistingCount;
+        }
 
-        long totalBytes = manifest.Sum(e => e.FileSize) + paks.Sum(p => p.FileSize) + launcherPlan.TotalZipBytes;
-        int totalCount = manifest.Count + paks.Sum(p => p.Files.Count) + launcherPlan.TotalCount;
+        List<PerfectWorldResEntry> downloadList = toDownload.ToList();
+        List<PakWorkItem> pakList = pakWorkItems.ToList();
 
-        // Verification finished: force a final "Verifying: Y / Y" report so the count visibly completes even when the
-        // throttled per-file reports above didn't land on the last value (a fast size-only verify may otherwise only
-        // ever show "0 / Y" before the phase flips to Download).
+        // Pre-flight disk-space check before transferring any bytes.
+        var spaceReqs = new List<PerfectWorldDownloadSpace.SpaceRequirement>(
+            downloadList.Count + pakList.Count + (launcherPlan?.ToDownload.Count ?? 0));
+        foreach (PerfectWorldResEntry entry in downloadList)
+        {
+            string localPath = PerfectWorldDownloadSpace.ResolveSafePath(installPath, entry.Filename);
+            long existingSize = File.Exists(localPath) ? new FileInfo(localPath).Length : 0;
+            long resumable = GetValidTempResumableBytes(localPath + ".tmp", entry.Md5, entry.FileSize);
+            spaceReqs.Add(new PerfectWorldDownloadSpace.SpaceRequirement(
+                Math.Max(0, entry.FileSize - resumable), existingSize));
+        }
+
+        foreach (PakWorkItem pakWork in pakList)
+        {
+            long missingBytes = pakWork.MissingFiles.Sum(f => f.Size);
+            long additional = pakWork.UseRangeFetch ? missingBytes : pakWork.Pak.FileSize + missingBytes;
+            long reclaimed = pakWork.UseRangeFetch ? 0 : pakWork.Pak.FileSize;
+            spaceReqs.Add(new PerfectWorldDownloadSpace.SpaceRequirement(additional, reclaimed));
+        }
+
+        if (launcherPlan != null)
+        {
+            foreach (PerfectWorldLauncherFile lf in launcherPlan.ToDownload)
+                spaceReqs.Add(new PerfectWorldDownloadSpace.SpaceRequirement(lf.ZipSize + lf.Size, lf.ZipSize));
+        }
+
+        PerfectWorldDownloadSpace.EnsureSufficientDiskSpace(installPath, spaceReqs);
+
+        long totalBytes = manifest.Sum(e => e.FileSize) + paks.Sum(p => p.FileSize) + (launcherPlan?.TotalZipBytes ?? 0);
+        int totalCount = manifest.Count + paks.Sum(p => p.Files.Count) + (launcherPlan?.TotalCount ?? 0);
+
         ReportProgress(0, verifyTotalCount, progressDelegate, force: true);
 
         // --- Download -----------------------------------------------------------------------------------
@@ -284,9 +369,6 @@ public partial class PerfectWorldGameInstaller
                 DownloadedBytes      = existingBytes,
                 TotalCountToDownload = totalCount,
                 DownloadedCount      = existingCount,
-                // Mirror the file counts into the state fields as well: older Collapse builds render the on-ring
-                // "X / Y" label from StateCount/TotalStateToComplete (newer builds prefer the asset counts), so
-                // keeping both in sync — as the official plugins do — makes the count show on every host version.
                 TotalStateToComplete = totalCount,
                 StateCount           = existingCount
             };
@@ -295,47 +377,49 @@ public partial class PerfectWorldGameInstaller
             _activeReportState   = downloadState;
         }
 
-        // Emit one combined progress+state report up front so the host populates the on-ring "X / Y" label
-        // immediately. ReportProgress drives both delegates (see its note); this also seeds the correct starting
-        // count when resuming a partially completed install instead of leaving the label at its "-" default.
         ReportProgress(existingBytes, existingCount, progressDelegate, force: true);
 
         long downloadedBytes = existingBytes;
         int downloadedCount = existingCount;
 
-        await Parallel.ForEachAsync(toDownload,
+        await Parallel.ForEachAsync(downloadList,
             new ParallelOptions { MaxDegreeOfParallelism = DownloadParallelism, CancellationToken = token },
             async (entry, ct) =>
             {
-                string localPath = Path.Combine(installPath,
-                    entry.Filename.Replace('/', Path.DirectorySeparatorChar));
+                string localPath = PerfectWorldDownloadSpace.ResolveSafePath(installPath, entry.Filename);
                 string? dir = Path.GetDirectoryName(localPath);
                 if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
 
                 string tempPath = localPath + ".tmp";
-
-                await DownloadContentFileAsync(entry.Md5, entry.FileSize, tempPath, ct, delta =>
+                try
                 {
-                    long nb = Interlocked.Add(ref downloadedBytes, delta);
-                    ReportProgress(nb, Volatile.Read(ref downloadedCount), progressDelegate, force: false);
-                }).ConfigureAwait(false);
+                    await DownloadContentFileAsync(entry.Md5, entry.FileSize, tempPath, ct, delta =>
+                    {
+                        long nb = Interlocked.Add(ref downloadedBytes, delta);
+                        ReportProgress(nb, Volatile.Read(ref downloadedCount), progressDelegate, force: false);
+                    }).ConfigureAwait(false);
 
-                if (!await CheckMd5Async(tempPath, entry.Md5, ct).ConfigureAwait(false))
-                {
-                    ForceDeleteFile(tempPath);
-                    throw new IOException($"MD5 mismatch for {entry.Filename}.");
+                    if (!await CheckMd5Async(tempPath, entry.Md5, ct).ConfigureAwait(false))
+                    {
+                        DeleteTempFileWithIdentity(tempPath);
+                        throw new IOException($"MD5 mismatch for {entry.Filename}.");
+                    }
+
+                    ForceDeleteFile(localPath);
+                    File.Move(tempPath, localPath);
+                    ForceDeleteFile(tempPath + TempIdentitySuffix);
                 }
-
-                ForceDeleteFile(localPath);
-                File.Move(tempPath, localPath);
+                catch
+                {
+                    if (!File.Exists(tempPath)) ForceDeleteFile(tempPath + TempIdentitySuffix);
+                    throw;
+                }
 
                 int nc = Interlocked.Increment(ref downloadedCount);
                 ReportProgress(Volatile.Read(ref downloadedBytes), nc, progressDelegate, force: true);
             }).ConfigureAwait(false);
 
-        // Download + extract the packed (pak) files. A pak is fetched whole (content-addressed) and each of its
-        // entries is sliced out and MD5-verified; already-correct entries inside a re-fetched pak are skipped.
-        await DownloadPaksAsync(paksToDownload, installPath,
+        await DownloadPaksAsync(pakList, installPath,
             onBytes: delta =>
             {
                 long nb = Interlocked.Add(ref downloadedBytes, delta);
@@ -348,46 +432,36 @@ public partial class PerfectWorldGameInstaller
             },
             token).ConfigureAwait(false);
 
-        // Download + install the vendor launcher (NTELauncher\). Each launcher file is an individual zip on the CDN,
-        // so this verifies the zip MD5, inflates it and verifies the inflated MD5 before placing it.
-        await DownloadLauncherPlanAsync(launcherPlan, installPath,
-            onBytes: delta =>
-            {
-                long nb = Interlocked.Add(ref downloadedBytes, delta);
-                ReportProgress(nb, Volatile.Read(ref downloadedCount), progressDelegate, force: false);
-            },
-            onFileDone: fileCount =>
-            {
-                int nc = Interlocked.Add(ref downloadedCount, fileCount);
-                ReportProgress(Volatile.Read(ref downloadedBytes), nc, progressDelegate, force: true);
-            },
-            token).ConfigureAwait(false);
+        if (launcherPlan != null)
+        {
+            await DownloadLauncherPlanAsync(launcherPlan, installPath,
+                onBytes: delta =>
+                {
+                    long nb = Interlocked.Add(ref downloadedBytes, delta);
+                    ReportProgress(nb, Volatile.Read(ref downloadedCount), progressDelegate, force: false);
+                },
+                onFileDone: fileCount =>
+                {
+                    int nc = Interlocked.Add(ref downloadedCount, fileCount);
+                    ReportProgress(Volatile.Read(ref downloadedBytes), nc, progressDelegate, force: true);
+                },
+                token).ConfigureAwait(false);
+        }
 
         // --- Completion ---------------------------------------------------------------------------------
         ReportProgress(totalBytes, totalCount, progressDelegate, force: true);
 
-        // Author the native pw_sdk patcher state so the game client accepts this directly-downloaded install
-        // (records the base build as installed, no voice) instead of looping on "更新失败". No-op unless the game
-        // opts in via PerfectWorldGameConfig.WritePatcherState.
         await WritePatcherStateAsync(installPath, remote, bundle, token).ConfigureAwait(false);
 
         Manager.WriteInstalledResVersion(remote.ResVersion);
-        Manager.ClearLauncherHasUpdate();
+        if (launcherPlan != null) Manager.ClearLauncherHasUpdate();
         progressStateDelegate?.Invoke(InstallProgressState.Completed);
 
         SharedStatic.InstanceLogger.LogInformation(
             "[PerfectWorldInstaller] Reconciliation to {Version} complete ({Res} files + {Paks} paks + launcher {Launcher} files).",
-            remote.ResVersion, manifest.Count, paks.Count, launcherPlan.TotalCount);
+            remote.ResVersion, manifest.Count, paks.Count, launcherPlan?.TotalCount ?? 0);
     }
 
-    /// <summary>
-    ///     Seeds the shared progress state for the Verify phase and switches the host label to "Verifying: 0 / total".
-    ///     Records the state delegate and the Verify phase so that every subsequent <see cref="ReportProgress"/> call
-    ///     re-asserts the state — older Collapse builds only (re)build the on-ring "X / Y" label inside their status
-    ///     callback (driven by the state delegate), so without re-asserting on each report the count would freeze for
-    ///     the whole verification pass. Byte fields are left at 0: nothing is downloaded while verifying, so the byte
-    ///     bar reads 0% until the download phase sets the real totals — the file count is the meaningful verify signal.
-    /// </summary>
     private void BeginVerifyPhase(int verifyTotalCount, InstallProgressDelegate? progressDelegate,
         InstallProgressStateDelegate? progressStateDelegate)
     {
@@ -403,8 +477,6 @@ public partial class PerfectWorldGameInstaller
             _activeReportState   = InstallProgressState.Verify;
         }
 
-        // Set the label immediately. This also covers the progressDelegate == null case, where ReportProgress is a
-        // no-op and would otherwise never switch the host into the Verify state.
         progressStateDelegate?.Invoke(InstallProgressState.Verify);
         ReportProgress(0, 0, progressDelegate, force: true);
     }
@@ -422,30 +494,22 @@ public partial class PerfectWorldGameInstaller
 
             _progress.DownloadedBytes = downloadedBytes;
             _progress.DownloadedCount = downloadedCount;
-            // Keep the state counter in lockstep with the asset counter so the host's file-count display advances
-            // regardless of whether it reads DownloadedCount or StateCount (see the initializer note above).
             _progress.StateCount      = downloadedCount;
             progressDelegate(in _progress);
 
-            // Re-assert the install phase on every report. Older Collapse builds only (re)build the on-ring
-            // "X / Y" label inside their status callback, which is driven by this state delegate — without this
-            // the label would freeze at the count captured when the phase began. Reporting both delegates together
-            // on every progress point mirrors the official plugins and keeps the count live on every host version.
             _activeStateDelegate?.Invoke(_activeReportState);
         }
     }
 
     /// <summary>
-    ///     Downloads a small resource fully into memory, trying every configured game-resource CDN root.
+    ///     Downloads a small metadata/manifest resource fully into memory, trying every effective game-resource CDN
+    ///     root with a bounded per-endpoint timeout.
     /// </summary>
     private Task<byte[]> DownloadBytesWithFallbackAsync(Func<string, string> urlBuilder, CancellationToken token)
     {
-        return DownloadBytesWithFallbackAsync(Manager.Config.GameResCdnUrls, urlBuilder, token);
+        return DownloadBytesWithFallbackAsync(Manager.EffectiveGameResCdnUrls, urlBuilder, token);
     }
 
-    /// <summary>
-    ///     Downloads a small resource fully into memory, trying every CDN root in <paramref name="cdnRoots"/> in order.
-    /// </summary>
     private async Task<byte[]> DownloadBytesWithFallbackAsync(string[] cdnRoots, Func<string, string> urlBuilder,
         CancellationToken token)
     {
@@ -455,9 +519,11 @@ public partial class PerfectWorldGameInstaller
             string url = urlBuilder(cdnRoot);
             try
             {
-                return await _downloadHttpClient.GetByteArrayAsync(url, token).ConfigureAwait(false);
+                using var cts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                cts.CancelAfter(ManifestRequestTimeout);
+                return await _downloadHttpClient.GetByteArrayAsync(url, cts.Token).ConfigureAwait(false);
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex) when (!(ex is OperationCanceledException && token.IsCancellationRequested))
             {
                 lastError = ex;
                 SharedStatic.InstanceLogger.LogWarning(
@@ -470,14 +536,18 @@ public partial class PerfectWorldGameInstaller
 
     private static byte[] ExtractZipEntry(byte[] zipBytes, string entryName)
     {
+        return TryExtractZipEntry(zipBytes, entryName)
+               ?? throw new InvalidDataException($"Zip does not contain '{entryName}'.");
+    }
+
+    private static byte[]? TryExtractZipEntry(byte[] zipBytes, string entryName)
+    {
         using var ms = new MemoryStream(zipBytes, false);
         using var archive = new ZipArchive(ms, ZipArchiveMode.Read);
 
         ZipArchiveEntry? entry = archive.Entries.FirstOrDefault(e =>
             string.Equals(e.Name, entryName, StringComparison.OrdinalIgnoreCase));
-
-        if (entry == null)
-            throw new InvalidDataException($"Zip does not contain '{entryName}'.");
+        if (entry == null) return null;
 
         using Stream entryStream = entry.Open();
         using var output = new MemoryStream();
@@ -485,35 +555,21 @@ public partial class PerfectWorldGameInstaller
         return output.ToArray();
     }
 
-    /// <summary>
-    ///     Returns the decoded remote catalog XML (<c>ResList.bin</c>) for <paramref name="resVersion"/>, reusing the
-    ///     copy retained by <see cref="GetManifestBundleAsync"/> when it is for the same version and otherwise
-    ///     fetching and decoding it afresh. Used by the patcher-state writer to copy per-file block checksums.
-    /// </summary>
-    private async Task<string> GetCatalogXmlAsync(string resVersion, CancellationToken token)
+    private async Task<string> GetCatalogXmlAsync(PerfectWorldRemoteConfig remote, CancellationToken token)
     {
-        if (_cachedCatalogXml is { } cached && _cachedManifestVersion == resVersion)
+        string versionKey = $"{Manager.EffectiveGameResBranch}|{remote.ResVersion}";
+        if (_cachedCatalogXml is { } cached && _cachedCatalogKey == versionKey)
             return cached;
 
         PerfectWorldGameConfig config = Manager.Config;
         byte[] zipBytes = await DownloadBytesWithFallbackAsync(
-            cdn => config.BuildResListZipUrl(cdn, Manager.EffectiveGameResBranch, resVersion), token).ConfigureAwait(false);
+            cdn => config.BuildResListZipUrl(cdn, Manager.EffectiveGameResBranch, remote.ResVersion), token).ConfigureAwait(false);
         byte[] resListBin = ExtractZipEntry(zipBytes, "ResList.bin");
-        return PatcherXml0.DecodeToXml(resListBin, config.AppId);
+        byte[] xmlBytes = PatcherXml0.DecodeToBytes(resListBin, config.AppId);
+        ValidateManifestHash(xmlBytes, remote.ListHash, $"ResList.bin ({versionKey})");
+        return Encoding.UTF8.GetString(xmlBytes);
     }
 
-    /// <summary>
-    ///     Writes the finalized native <c>pw_sdk PatcherSDK</c> state (<c>config.xml</c> + <c>ResList.xml</c> +
-    ///     <c>tmp/client.xml</c>) for the just-completed install/update when the game requires it (see
-    ///     <see cref="PerfectWorldGameConfig.WritePatcherState"/> and <see cref="PerfectWorldPatcherState"/>). The
-    ///     state records the installed base build together with any voice/tag language sections the plugin kept on disk
-    ///     (none for NTE, which defers every voice), so the in-game client no longer sees a zero local version (which
-    ///     caused the "更新失败" loop) and downloads the language it selects on demand. The flat <c>tmp/client.xml</c> is
-    ///     the client manifest the in-game updater re-reads on return to login; without it that updater sees an empty
-    ///     client list and loops on "更新失败" even when the launcher check passed. Best-effort: any failure is logged
-    ///     but does not fail the install — the downloaded files are all present and the state can be regenerated by a
-    ///     subsequent verify/repair — while genuine caller cancellation still propagates.
-    /// </summary>
     private async Task WritePatcherStateAsync(string installPath, PerfectWorldRemoteConfig remote,
         ManifestBundle bundle, CancellationToken token)
     {
@@ -523,7 +579,7 @@ public partial class PerfectWorldGameInstaller
 
         try
         {
-            string catalogXml = await GetCatalogXmlAsync(remote.ResVersion, token).ConfigureAwait(false);
+            string catalogXml = await GetCatalogXmlAsync(remote, token).ConfigureAwait(false);
 
             string resListXml = PerfectWorldPatcherState.BuildLocalResListXml(
                 bundle.Files, bundle.Paks, catalogXml, remote.ResVersion, installPath,
@@ -546,8 +602,6 @@ public partial class PerfectWorldGameInstaller
             byte[] clientEncoded = PatcherXml0.EncodeFromXml(clientXml, config.AppId);
             await File.WriteAllBytesAsync(clientPath, clientEncoded, token).ConfigureAwait(false);
 
-            // Remove any stale write-ahead ".tmp" backups so the patcher's crash-safe reader never prefers an
-            // outdated sibling over the state we just wrote.
             ForceDeleteFile(configPath + ".tmp");
             ForceDeleteFile(resListPath + ".tmp");
             ForceDeleteFile(clientPath + ".tmp");

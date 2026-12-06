@@ -159,7 +159,8 @@ public static class PerfectWorldPatcherState
         out string clientXml)
     {
         XElement? root = XDocument.Parse(catalogXml).Root;
-        tag = (string?)root?.Attribute("tag") ?? "baseTag";
+        // Omit <Tag>/<BaseTag> when the catalog root declares no tag (e.g. P5X); NTE declares tag="baseTag".
+        tag = (string?)root?.Attribute("tag") ?? string.Empty;
         string version = (string?)root?.Attribute("version") ?? resVersion;
 
         // filename (normalized to '/') -> catalog <Res> element carrying <Block> children / a blockSize attribute.
@@ -214,7 +215,10 @@ public static class PerfectWorldPatcherState
 
         var sb = new StringBuilder(128 * 1024);
         sb.Append("<?xml version=\"1.0\" encoding=\"utf-8\" ?>\n");
-        sb.Append("<ResList version=\"").Append(Escape(version)).Append("\" tag=\"").Append(Escape(tag)).Append("\">\n");
+        if (!string.IsNullOrEmpty(tag))
+            sb.Append("<ResList version=\"").Append(Escape(version)).Append("\" tag=\"").Append(Escape(tag)).Append("\">\n");
+        else
+            sb.Append("<ResList version=\"").Append(Escape(version)).Append("\">\n");
 
         // Installed voice/tag languages first, one <BaseVersion> block each (only sections with kept files), ordered
         // by section for determinism. Files within a block are sorted ordinally by filename, matching the official file.
@@ -434,6 +438,132 @@ public static class PerfectWorldPatcherState
     {
         byte[] hash = SHA1.HashData(Encoding.UTF8.GetBytes(value));
         return Convert.ToHexString(hash).ToLowerInvariant();
+    }
+
+    /// <summary>
+    ///     Detects voice/tag packs already installed on disk (from <c>PatcherSDK\config.xml</c>,
+    ///     <c>PatcherSDK\ResList.xml</c>, and any known voice tags present under <c>TagPatchPaks</c>) so updates
+    ///     preserve and delta-patch installed voices instead of wiping their bookkeeping back to empty.
+    /// </summary>
+    public static HashSet<string> ReadInstalledVoiceTags(string? installPath, PerfectWorldGameConfig config)
+    {
+        var tags = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(installPath) || !Directory.Exists(installPath))
+            return tags;
+
+        string stateDir = Path.Combine(installPath, config.LauncherRootDirName, "UserData", "Patcher", "PatcherSDK");
+
+        // 1. Official PatcherSDK\config.xml -> <BaseVerson><Res Tag="pakchunk101" .../>
+        string configPath = Path.Combine(stateDir, "config.xml");
+        if (File.Exists(configPath))
+        {
+            try
+            {
+                XElement? root = XDocument.Parse(File.ReadAllText(configPath).TrimStart('\uFEFF')).Root;
+                if (root != null)
+                {
+                    foreach (XElement bv in root.Descendants())
+                    {
+                        if (!string.Equals(bv.Name.LocalName, BaseVersonElement, StringComparison.OrdinalIgnoreCase) &&
+                            !string.Equals(bv.Name.LocalName, "BaseVersion", StringComparison.OrdinalIgnoreCase))
+                            continue;
+
+                        foreach (XElement res in bv.Elements())
+                        {
+                            string? tagAttr = (string?)res.Attribute("Tag") ?? (string?)res.Attribute("tag");
+                            if (!string.IsNullOrWhiteSpace(tagAttr))
+                                tags.Add(tagAttr.Trim());
+                        }
+                    }
+                }
+            }
+            catch { /* best effort */ }
+        }
+
+        // 2. Official PatcherSDK\ResList.xml (PatcherXML0-encoded) -> <BaseVersion tag="pakchunk101">
+        string resListPath = Path.Combine(stateDir, "ResList.xml");
+        if (File.Exists(resListPath))
+        {
+            try
+            {
+                string xml = Utils.PatcherXml0.DecodeFileToXml(resListPath, config.AppId);
+                XElement? root = XDocument.Parse(xml).Root;
+                if (root != null)
+                {
+                    foreach (XElement bv in root.Descendants())
+                    {
+                        if (!string.Equals(bv.Name.LocalName, "BaseVersion", StringComparison.OrdinalIgnoreCase))
+                            continue;
+
+                        string? tagAttr = (string?)bv.Attribute("tag") ?? (string?)bv.Attribute("Tag");
+                        if (!string.IsNullOrWhiteSpace(tagAttr))
+                            tags.Add(tagAttr.Trim());
+                    }
+                }
+            }
+            catch { /* best effort */ }
+        }
+
+        // 3. Direct on-disk check for known voice pack tags under any TagPatchPaks folder inside ContentRootDirName.
+        if (config.AvailableVoicePacks.Length > 0)
+        {
+            string contentRoot = Path.Combine(installPath, config.ContentRootDirName);
+            if (Directory.Exists(contentRoot))
+            {
+                try
+                {
+                    foreach (string dir in Directory.EnumerateDirectories(contentRoot, "TagPatchPaks",
+                                 new EnumerationOptions { RecurseSubdirectories = true, MaxRecursionDepth = 5, IgnoreInaccessible = true }))
+                    {
+                        foreach (string filePath in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
+                        {
+                            string fileName = Path.GetFileName(filePath);
+                            if (new FileInfo(filePath).Length == 0) continue;
+
+                            foreach ((string tag, _) in config.AvailableVoicePacks)
+                            {
+                                if (fileName.Contains(tag, StringComparison.OrdinalIgnoreCase))
+                                    tags.Add(tag);
+                            }
+                        }
+                    }
+                }
+                catch { /* best effort */ }
+            }
+        }
+
+        return tags;
+    }
+
+    /// <summary>
+    ///     Reads the local <c>PatcherSDK\ResList.xml</c> index (filename → (FileSize, Md5)) so incremental update
+    ///     planning and size estimation can skip re-hashing unchanged multi-GB files when size and local manifest
+    ///     both agree. Returns <see langword="null"/> if absent or unreadable.
+    /// </summary>
+    public static Dictionary<string, (long Size, string Md5)>? TryReadLocalResListIndex(
+        string? installPath, PerfectWorldGameConfig config)
+    {
+        if (string.IsNullOrWhiteSpace(installPath)) return null;
+
+        string resListPath = Path.Combine(installPath, config.LauncherRootDirName,
+            "UserData", "Patcher", "PatcherSDK", "ResList.xml");
+        if (!File.Exists(resListPath)) return null;
+
+        try
+        {
+            string xml = Utils.PatcherXml0.DecodeFileToXml(resListPath, config.AppId);
+            List<PerfectWorldResEntry> entries = PerfectWorldManifest.ParseResList(xml);
+            if (entries.Count == 0) return null;
+
+            var index = new Dictionary<string, (long Size, string Md5)>(entries.Count, StringComparer.OrdinalIgnoreCase);
+            foreach (PerfectWorldResEntry entry in entries)
+                index[entry.Filename] = (entry.FileSize, entry.Md5);
+            return index;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private static string Escape(string value)

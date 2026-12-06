@@ -158,7 +158,7 @@ public partial class PerfectWorldLauncherApiNews : LauncherApiNewsBase
         for (int i = 0; i < count; i++)
         {
             CarouselItem item = _carouselItems[i];
-            memory[i].Write(null, item.Image, item.Link);
+            memory[i].Write(item.Title, item.Image, item.Link);
         }
 
         handle       = memory.AsSafePointer();
@@ -364,14 +364,13 @@ public partial class PerfectWorldLauncherApiNews : LauncherApiNewsBase
     {
         var items = new List<CarouselItem>();
 
-        int start = js.IndexOf('{');
-        int end   = js.LastIndexOf('}');
-        if (start < 0 || end <= start)
+        string? jsonObject = ExtractJsonObjectContainingKey(js, _config.BannerJsCarouselKey);
+        if (string.IsNullOrEmpty(jsonObject))
         {
             return items;
         }
 
-        using var doc = JsonDocument.Parse(js.Substring(start, end - start + 1));
+        using var doc = JsonDocument.Parse(jsonObject);
         if (!doc.RootElement.TryGetProperty(_config.BannerJsCarouselKey, out JsonElement lb1) ||
             lb1.ValueKind != JsonValueKind.Array)
         {
@@ -388,13 +387,75 @@ public partial class PerfectWorldLauncherApiNews : LauncherApiNewsBase
                 continue;
             }
 
+            string? title = el.TryGetProperty("title", out JsonElement tt) && tt.ValueKind == JsonValueKind.String
+                ? tt.GetString()
+                : null;
             string? link = el.TryGetProperty("link", out JsonElement lk) && lk.ValueKind == JsonValueKind.String
                 ? lk.GetString()
                 : null;
-            items.Add(new CarouselItem(big, link ?? string.Empty));
+            items.Add(new CarouselItem(title, big, link ?? string.Empty));
         }
 
         return items;
+    }
+
+    /// <summary>
+    ///     Extracts the balanced JSON object literal containing <paramref name="carouselKey"/> using a string-aware
+    ///     brace-depth scan, avoiding truncation/over-capture when a JS file declares multiple object variables.
+    /// </summary>
+    private static string? ExtractJsonObjectContainingKey(string script, string carouselKey)
+    {
+        if (string.IsNullOrEmpty(script)) return null;
+
+        int pos = 0;
+        while (pos < script.Length)
+        {
+            int start = script.IndexOf('{', pos);
+            if (start < 0) return null;
+
+            int end = FindBalancedObjectEnd(script, start);
+            if (end <= start) return null;
+
+            ReadOnlySpan<char> slice = script.AsSpan(start, end - start + 1);
+            if (slice.Contains(carouselKey.AsSpan(), StringComparison.Ordinal))
+            {
+                return slice.ToString();
+            }
+
+            pos = end + 1;
+        }
+
+        return null;
+    }
+
+    private static int FindBalancedObjectEnd(string text, int objectStart)
+    {
+        int depth = 0;
+        bool inString = false;
+        bool escape = false;
+
+        for (int i = objectStart; i < text.Length; i++)
+        {
+            char c = text[i];
+            if (escape)
+            {
+                escape = false;
+                continue;
+            }
+
+            if (inString)
+            {
+                if (c == '\\') escape = true;
+                else if (c == '"') inString = false;
+                continue;
+            }
+
+            if (c == '"') inString = true;
+            else if (c == '{') depth++;
+            else if (c == '}' && --depth == 0) return i;
+        }
+
+        return -1;
     }
 
     private string AbsolutizeUrl(string href)
@@ -424,7 +485,7 @@ public partial class PerfectWorldLauncherApiNews : LauncherApiNewsBase
 
     private readonly record struct NewsItem(string Title, string Url, string Date, LauncherNewsEntryType Type);
 
-    private readonly record struct CarouselItem(string Image, string Link);
+    private readonly record struct CarouselItem(string? Title, string Image, string Link);
 
     private readonly record struct SocialItem(string Key, string? ClickUrl, string? QrImage, string? Tip);
 

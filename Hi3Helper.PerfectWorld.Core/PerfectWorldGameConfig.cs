@@ -143,6 +143,69 @@ public sealed class PerfectWorldGameConfig
     public string? LocalBackgroundResPackRelativePath { get; init; }
 
     /// <summary>
+    ///     Optional exact virtual path inside <see cref="LocalBackgroundResPackRelativePath"/> (a Qt <c>qres</c>
+    ///     archive) for the background image. When <see langword="null"/>, the <c>qres</c> directory tree is
+    ///     enumerated (decompressing zlib entries as needed) and the largest wide-landscape PNG is selected,
+    ///     falling back to raw PNG signature scanning if needed.
+    /// </summary>
+    public string? LocalBackgroundResPackRccPath { get; init; }
+
+    /// <summary>
+    ///     Optional install-relative path to a Qt <c>qres</c> pack carrying a decorative game logo / version slogan
+    ///     overlay (e.g. <c>NTELauncher\ResData\1289.dat</c> or <c>P5XLaunch\ResData\1264.dat</c>).
+    /// </summary>
+    public string? LogoOverlayResPackRelativePath { get; init; }
+
+    /// <summary>
+    ///     Exact virtual path inside <see cref="LogoOverlayResPackRelativePath"/> (or the remote res pack matched by
+    ///     <see cref="RemoteResPackManifestSuffix"/>) of the PNG overlay served through
+    ///     <c>GetLogoOverlayEntries</c>, e.g. <c>res/res/1289/main/slogan.png</c>.
+    /// </summary>
+    public string? LogoOverlayRccPath { get; init; }
+
+    /// <summary>
+    ///     Optional path suffix inside the launcher self-update <c>AllFiles.xml</c> manifest that points to the
+    ///     vendor's <c>qres</c> resource pack archive (e.g. <c>/ResData/1264.dat</c> or <c>/ResData/1289.dat</c>).
+    ///     Used to fetch and cache the pack from the launcher CDN when the game is not installed locally yet (so
+    ///     P5X background and NTE/P5X version slogan work even pre-install).
+    /// </summary>
+    public string? RemoteResPackManifestSuffix { get; init; }
+
+    /// <summary>
+    ///     Optional Windows registry locations (<c>SubKey</c>, <c>ValueName</c>) probed under <c>HKLM</c> and
+    ///     <c>HKCU</c> by <c>FindExistingInstallPathAsync</c> to auto-locate a pre-existing installation.
+    /// </summary>
+    public (string SubKey, string ValueName)[] RegistryInstallLocations { get; init; } = [];
+
+    /// <summary>
+    ///     Optional display descriptors for on-demand voice/tag packs under <see cref="DeferredContentPathMarkers"/>
+    ///     (e.g. <c>("pakchunk101", "中文语音")</c>). Used by the settings page and dynamic installed-voice detection.
+    /// </summary>
+    public (string Tag, string DisplayName)[] AvailableVoicePacks { get; init; } = [];
+
+    /// <summary>
+    ///     When <see langword="true"/>, the game settings page exposes graphics API overrides (Default / DirectX 11 /
+    ///     DirectX 12) appended to launch arguments when applicable (e.g. UE5 titles such as 异环/NTE).
+    /// </summary>
+    public bool SupportsGraphicsApiSetting { get; init; }
+
+    /// <summary>
+    ///     Stable profile identifier used to store per-game plugin settings JSON under
+    ///     <c>%LOCALAPPDATA%\CollapseLauncher\Plugins\PerfectWorld\</c>. Falls back to <see cref="AppId"/>.
+    /// </summary>
+    public string SettingsProfileKey { get; init; } = string.Empty;
+
+    /// <summary>Validates that a dynamically discovered branch name is a safe single URL path segment.</summary>
+    public static bool IsValidBranchName(string? branch)
+    {
+        if (string.IsNullOrWhiteSpace(branch) || branch is "." or "..") return false;
+        foreach (char c in branch)
+            if (!char.IsAsciiLetterOrDigit(c) && c is not ('_' or '-' or '.'))
+                return false;
+        return true;
+    }
+
+    /// <summary>
     ///     Install-relative path substrings whose matching manifest content is deferred (NOT fetched at install
     ///     time) because it is optional, on-demand content. For 异环/NTE this is <c>["/TagPatchPaks/"]</c>: the
     ///     per-language voice packs (<c>pakchunk101</c> = Chinese, <c>102/103/104</c> = Japanese/English/Korean)

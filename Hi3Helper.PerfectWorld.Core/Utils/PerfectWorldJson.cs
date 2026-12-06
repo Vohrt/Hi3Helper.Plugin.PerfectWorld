@@ -51,6 +51,55 @@ internal static class PerfectWorldJson
     }
 
     /// <summary>
+    ///     Returns all string elements of the first <paramref name="propertyName"/> JSON string array property
+    ///     (e.g. <c>"gameResUrl": ["https://...", "https://..."]</c>), or an empty array when missing/invalid.
+    /// </summary>
+    public static string[] TryGetStringArray(string? json, string propertyName)
+    {
+        if (string.IsNullOrEmpty(json)) return [];
+
+        string needle = "\"" + propertyName + "\"";
+        int index = 0;
+        while (true)
+        {
+            index = json.IndexOf(needle, index, StringComparison.Ordinal);
+            if (index < 0) return [];
+
+            int cursor = index + needle.Length;
+            SkipWhitespace(json, ref cursor);
+            if (cursor >= json.Length || json[cursor] != ':')
+            {
+                index += needle.Length;
+                continue;
+            }
+
+            cursor++; // ':'
+            SkipWhitespace(json, ref cursor);
+            if (cursor >= json.Length || json[cursor] != '[')
+            {
+                index += needle.Length;
+                continue;
+            }
+
+            cursor++; // '['
+            var values = new System.Collections.Generic.List<string>();
+            while (cursor < json.Length)
+            {
+                SkipWhitespace(json, ref cursor);
+                if (cursor >= json.Length) break;
+                if (json[cursor] == ']') return [.. values];
+                if (json[cursor] == ',') { cursor++; continue; }
+                if (json[cursor] != '"') return [.. values];
+
+                string item = ReadQuoted(json, ref cursor);
+                if (!string.IsNullOrWhiteSpace(item)) values.Add(item.Trim());
+            }
+
+            return [.. values];
+        }
+    }
+
+    /// <summary>
     ///     Decodes a base64 vendor blob (UTF-8 JSON) and returns the requested string property.
     /// </summary>
     public static string? TryGetStringFromBase64(string? base64, string propertyName)

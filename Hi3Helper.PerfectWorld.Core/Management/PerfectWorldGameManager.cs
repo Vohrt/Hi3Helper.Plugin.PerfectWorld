@@ -1,8 +1,11 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Runtime.InteropServices.Marshalling;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Hi3Helper.Plugin.Core;
@@ -11,6 +14,7 @@ using Hi3Helper.Plugin.Core.Utility;
 using Hi3Helper.PerfectWorld.Core.Management.Api;
 using Hi3Helper.PerfectWorld.Core.Utils;
 using Microsoft.Extensions.Logging;
+using Microsoft.Win32;
 
 namespace Hi3Helper.PerfectWorld.Core.Management;
 
@@ -34,8 +38,16 @@ public partial class PerfectWorldGameManager : GameManagerBase
     private PerfectWorldRemoteConfig? _remoteConfig;
 
     // The branch the current _remoteConfig was actually read from (see EffectiveGameResBranch): the seed branch from
-    // the preset, the vendor's on-disk PatcherConfig.json, or the branch advertised inside config.xml.
+    // the preset, the vendor's on-disk PatcherConfig.json, the remote launcher manifest's PatcherConfig.json, or the
+    // branch advertised inside config.xml.
     private string? _effectiveGameResBranch;
+    private string[]? _effectiveGameResCdnUrls;
+    private string? _lastSuccessfulHost;
+    private string? _preloadBranch;
+    private int _remoteLauncherBranchProbed;
+
+    private static readonly TimeSpan MetadataRequestTimeout = TimeSpan.FromSeconds(10);
+    private const int MaxBranchHops = 8;
 
     // 0 = the installed version has not been resolved from disk yet for the current game path. Reset whenever the path
     // changes, so EnsureLocalVersionProbed() re-reads it for the new location.
@@ -127,25 +139,48 @@ public partial class PerfectWorldGameManager : GameManagerBase
         set => base.CurrentGameVersion = value;
     }
 
-    // pw_sdk exposes upcoming versions through the same delta channel; a dedicated preload feed is not used.
-    protected override bool HasPreload => false;
+    protected override bool HasPreload =>
+        IsInstalled &&
+        !HasUpdate &&
+        CurrentGameVersion != GameVersion.Empty &&
+        CurrentGameVersion == ApiGameVersion &&
+        ApiPreloadGameVersion != GameVersion.Empty &&
+        CurrentGameVersion < ApiPreloadGameVersion &&
+        !string.IsNullOrEmpty(_preloadBranch);
 
     protected override GameVersion ApiGameVersion { get; set; } = GameVersion.Empty;
     protected override GameVersion ApiPreloadGameVersion { get; set; } = GameVersion.Empty;
+
+    /// <summary>Target resource branch for an advertised active preload, or <see langword="null"/> when unavailable.</summary>
+    internal string? PreloadBranch => _preloadBranch;
 
     /// <summary>
     ///     The game-resource branch the current remote config actually lives on.
     /// </summary>
     /// <remarks>
     ///     Normally <see cref="PerfectWorldGameConfig.GameResBranch"/>, but a <c>pw_sdk</c> title can move its live
-    ///     resources to a different branch at a major version bump and leave the old one frozen on its last manifest
-    ///     (异环/NTE 1.4: <c>publish_PC</c> → <c>PC_140</c>; a plugin that keeps reading the old branch keeps seeing the
-    ///     previous version and never reports the update). Resolved by <see cref="GetRemoteConfigAsync"/> from, in order:
-    ///     the vendor's on-disk <c>PatcherConfig.json</c>, and the branch advertised inside the fetched
-    ///     <c>config.xml</c>. Every resource URL — and the forged <c>PatcherSDK</c> state's <c>LocalBranch</c> — must be
-    ///     built with this value rather than the seed branch.
+    ///     resources across multiple branches over major version bumps (e.g. 异环/NTE: <c>publish_PC</c> →
+    ///     <c>PC_140</c> → <c>PC_150</c>) and newer branches may stop publishing <c>&lt;ResConfig&gt;</c> altogether.
+    ///     Resolved by <see cref="GetRemoteConfigAsync"/> via: on-disk <c>PatcherConfig.json</c>, multi-hop
+    ///     <c>config.xml</c> <c>&lt;ResConfig&gt;</c> traversal, and remote launcher manifest
+    ///     (<c>Version.ini</c> → <c>AllFiles.xml</c> → <c>PatcherConfig.json.zip</c>) discovery.
     /// </remarks>
     internal string EffectiveGameResBranch => _effectiveGameResBranch ?? _config.GameResBranch;
+
+    /// <summary>
+    ///     Active game-resource CDN roots (from remote <c>PatcherConfig.json</c> when discovered, otherwise the
+    ///     configured <see cref="PerfectWorldGameConfig.GameResCdnUrls"/>), ordered with the last healthy host first.
+    /// </summary>
+    internal string[] EffectiveGameResCdnUrls
+    {
+        get
+        {
+            string[] roots = _effectiveGameResCdnUrls is { Length: > 0 } discovered
+                ? discovered
+                : _config.GameResCdnUrls;
+            return OrderUrlsByPreferredHost(roots);
+        }
+    }
 
     /// <summary>
     ///     Returns the cached remote config, fetching it once if required.
@@ -154,56 +189,128 @@ public partial class PerfectWorldGameManager : GameManagerBase
     {
         if (!forceRefresh && _remoteConfig != null) return _remoteConfig;
 
-        // Start from the branch the vendor's own patcher configuration declares (it is rewritten when the title moves
-        // to a new resource branch during a launcher update), falling back to the preset's seed branch.
+        // 1. Resolve starting branch from on-disk PatcherConfig.json (if present) or the preset seed branch.
         string branch = ResolveSeedGameResBranch();
-        PerfectWorldRemoteConfig? remote = await FetchRemoteConfigAsync(branch, token).ConfigureAwait(false);
+        string[] cdnRoots = EffectiveGameResCdnUrls;
 
-        if (remote != null && !string.IsNullOrEmpty(remote.ResourceBranch) &&
-            !string.Equals(remote.ResourceBranch, branch, StringComparison.OrdinalIgnoreCase))
+        // 2. Fetch config.xml and follow <ResConfig> branchName across arbitrarily many hops (cycle-checked).
+        (string resolvedBranch, PerfectWorldRemoteConfig? remote) =
+            await FetchRemoteConfigWithHopsAsync(branch, cdnRoots, token).ConfigureAwait(false);
+
+        // 3. Remote launcher PatcherConfig.json.zip probe:
+        //    - Required when the seed/local branch failed completely (remote == null), OR
+        //    - Best-effort once per session (or whenever force-refreshing a branch that publishes no <ResConfig>,
+        //      such as PC_150, so a future migration to PC_160 is still discovered automatically even before the
+        //      vendor launcher rewrites the local PatcherConfig.json).
+        bool shouldProbeRemoteLauncher =
+            _config.LauncherCdnUrls.Length > 0 &&
+            (remote == null ||
+             (forceRefresh && string.IsNullOrEmpty(remote.ResourceBranch)) ||
+             Volatile.Read(ref _remoteLauncherBranchProbed) == 0);
+
+        if (shouldProbeRemoteLauncher)
         {
-            // The config we just read advertises a different live branch. The branch we read from is frozen at the
-            // version it was retired on, so re-read config.xml from the advertised branch to get the current version.
-            // This mirrors the vendor patcher (its log shows LocalBranch → RemoteBranch) and is what keeps the plugin
-            // from reporting a stale "already up to date".
-            SharedStatic.InstanceLogger.LogInformation(
-                "[PerfectWorldManager] config.xml advertises resource branch {Declared} (read from {Current}); re-reading from the advertised branch.",
-                remote.ResourceBranch, branch);
+            (string? launcherBranch, string[]? launcherResUrls) =
+                await TryProbeRemoteLauncherPatcherConfigAsync(token).ConfigureAwait(false);
+            Volatile.Write(ref _remoteLauncherBranchProbed, 1);
 
-            PerfectWorldRemoteConfig? advertised = await FetchRemoteConfigAsync(remote.ResourceBranch, token)
-                .ConfigureAwait(false);
-            if (advertised != null)
+            if (launcherResUrls is { Length: > 0 })
             {
-                branch = remote.ResourceBranch;
-                remote = advertised;
+                _effectiveGameResCdnUrls = launcherResUrls;
+                cdnRoots = EffectiveGameResCdnUrls;
+            }
+
+            if (!string.IsNullOrEmpty(launcherBranch) &&
+                (remote == null || !string.Equals(launcherBranch, resolvedBranch, StringComparison.OrdinalIgnoreCase)))
+            {
+                SharedStatic.InstanceLogger.LogInformation(
+                    "[PerfectWorldManager] Remote launcher PatcherConfig.json declares live branch {Declared} (current: {Current}); reading config.xml from it.",
+                    launcherBranch, resolvedBranch);
+
+                (string probedBranch, PerfectWorldRemoteConfig? probedRemote) =
+                    await FetchRemoteConfigWithHopsAsync(launcherBranch, cdnRoots, token).ConfigureAwait(false);
+                if (probedRemote != null)
+                {
+                    resolvedBranch = probedBranch;
+                    remote = probedRemote;
+                }
             }
         }
 
         if (remote == null) return _remoteConfig;
 
-        _effectiveGameResBranch = branch;
+        _effectiveGameResBranch = resolvedBranch;
         _remoteConfig = remote;
         SharedStatic.InstanceLogger.LogInformation(
-            "[PerfectWorldManager] Remote config: branch={Branch}, ResVersion={Version}, ResSize={Size}",
-            branch, remote.ResVersion, remote.ResSize);
+            "[PerfectWorldManager] Remote config: branch={Branch}, ResVersion={Version}, ResSize={Size}, PreRelease={PreStatus}/{PreBranch}/{PreVer}",
+            resolvedBranch, remote.ResVersion, remote.ResSize,
+            string.IsNullOrEmpty(remote.PreReleaseStatus) ? "none" : remote.PreReleaseStatus,
+            string.IsNullOrEmpty(remote.PreReleaseBranch) ? "-" : remote.PreReleaseBranch,
+            string.IsNullOrEmpty(remote.PreReleaseVersion) ? "-" : remote.PreReleaseVersion);
         return _remoteConfig;
     }
 
     /// <summary>
-    ///     Fetches and parses <c>config.xml</c> from <paramref name="branch"/> on every configured CDN in order.
+    ///     Fetches <c>config.xml</c> starting at <paramref name="startBranch"/> and follows any valid
+    ///     <c>&lt;ResConfig&gt;</c> <c>branchName</c> redirections in a bounded, cycle-safe loop.
     /// </summary>
-    private async Task<PerfectWorldRemoteConfig?> FetchRemoteConfigAsync(string branch, CancellationToken token)
+    private async Task<(string Branch, PerfectWorldRemoteConfig? Config)> FetchRemoteConfigWithHopsAsync(
+        string startBranch, string[] cdnRoots, CancellationToken token)
     {
-        foreach (string cdnRoot in _config.GameResCdnUrls)
+        string branch = startBranch;
+        var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { branch };
+        PerfectWorldRemoteConfig? remote = await FetchRemoteConfigAsync(branch, cdnRoots, token).ConfigureAwait(false);
+
+        for (int hop = 0; hop < MaxBranchHops && remote != null; hop++)
+        {
+            string nextBranch = remote.ResourceBranch;
+            if (!PerfectWorldGameConfig.IsValidBranchName(nextBranch) ||
+                string.Equals(nextBranch, branch, StringComparison.OrdinalIgnoreCase) ||
+                !visited.Add(nextBranch))
+            {
+                break;
+            }
+
+            SharedStatic.InstanceLogger.LogInformation(
+                "[PerfectWorldManager] config.xml advertises resource branch {Declared} (read from {Current}, hop {Hop}); following redirect.",
+                nextBranch, branch, hop + 1);
+
+            PerfectWorldRemoteConfig? advertised =
+                await FetchRemoteConfigAsync(nextBranch, cdnRoots, token).ConfigureAwait(false);
+            if (advertised == null)
+                break;
+
+            branch = nextBranch;
+            remote = advertised;
+        }
+
+        return (branch, remote);
+    }
+
+    /// <summary>
+    ///     Fetches and parses <c>config.xml</c> from <paramref name="branch"/> on every configured CDN in order,
+    ///     applying a bounded per-endpoint timeout so a stalled primary mirror fails over promptly.
+    /// </summary>
+    private Task<PerfectWorldRemoteConfig?> FetchRemoteConfigAsync(string branch, string[] cdnRoots, CancellationToken token)
+        => FetchRemoteConfigInternalAsync(branch, OrderUrlsByPreferredHost(cdnRoots), token);
+
+    internal Task<PerfectWorldRemoteConfig?> FetchRemoteConfigForBranchAsync(string branch, CancellationToken token)
+        => FetchRemoteConfigAsync(branch, EffectiveGameResCdnUrls, token);
+
+    private async Task<PerfectWorldRemoteConfig?> FetchRemoteConfigInternalAsync(
+        string branch, string[] cdnRoots, CancellationToken token)
+    {
+        foreach (string cdnRoot in cdnRoots)
         {
             string url = _config.BuildConfigXmlUrl(cdnRoot, branch);
             try
             {
-                string xml = await ApiResponseHttpClient.GetStringAsync(url, token).ConfigureAwait(false);
+                string xml = await GetStringWithTimeoutAsync(url, token).ConfigureAwait(false);
+                RememberSuccessfulHost(url);
                 return PerfectWorldRemoteConfig.Parse(xml);
             }
-            // Only a genuine caller cancellation should abort the CDN loop. An HttpClient *timeout* also surfaces as
-            // an OperationCanceledException/TaskCanceledException but with the caller's token NOT cancelled, and that
+            // Only a genuine caller cancellation should abort the CDN loop. An HttpClient or per-endpoint timeout
+            // also surfaces as an OperationCanceledException/TaskCanceledException with token NOT cancelled, and
             // must fall through to the next CDN like any other transient failure.
             catch (Exception ex) when (!(ex is OperationCanceledException && token.IsCancellationRequested))
             {
@@ -213,6 +320,161 @@ public partial class PerfectWorldGameManager : GameManagerBase
         }
 
         return null;
+    }
+
+    /// <summary>
+    ///     Discovers the active resource branch (and optional updated <c>gameResUrl</c> list) directly from the
+    ///     remote launcher self-update tree: <c>Version.ini → AllFiles.xml → PatcherConfig.json.zip</c>.
+    /// </summary>
+    private async Task<(string? Branch, string[]? GameResUrls)> TryProbeRemoteLauncherPatcherConfigAsync(
+        CancellationToken token)
+    {
+        try
+        {
+            string[] launcherCdns = OrderUrlsByPreferredHost(_config.LauncherCdnUrls);
+            string? versionDir = null;
+            foreach (string cdn in launcherCdns)
+            {
+                string versionIniUrl = _config.BuildLauncherVersionIniUrl(cdn);
+                try
+                {
+                    string iniText = await GetStringWithTimeoutAsync(versionIniUrl, token).ConfigureAwait(false);
+                    (string? fileListUrl, _, _) = PerfectWorldLauncherManifestParser.ParseVersionIni(iniText);
+                    versionDir = PerfectWorldLauncherManifestParser.ExtractVersionDir(fileListUrl ?? string.Empty);
+                    if (!string.IsNullOrEmpty(versionDir))
+                    {
+                        RememberSuccessfulHost(versionIniUrl);
+                        break;
+                    }
+                }
+                catch (Exception ex) when (!(ex is OperationCanceledException && token.IsCancellationRequested))
+                {
+                    SharedStatic.InstanceLogger.LogWarning(
+                        "[PerfectWorldManager] Remote launcher Version.ini probe failed for {Cdn}: {Msg}", cdn, ex.Message);
+                }
+            }
+
+            if (string.IsNullOrEmpty(versionDir))
+                return (null, null);
+
+            PerfectWorldLauncherManifest? manifest = null;
+            foreach (string cdn in OrderUrlsByPreferredHost(_config.LauncherCdnUrls))
+            {
+                string allFilesUrl = _config.BuildLauncherAllFilesUrl(cdn, versionDir);
+                try
+                {
+                    string xml = await GetStringWithTimeoutAsync(allFilesUrl, token).ConfigureAwait(false);
+                    manifest = PerfectWorldLauncherManifestParser.ParseAllFiles(xml, versionDir);
+                    RememberSuccessfulHost(allFilesUrl);
+                    break;
+                }
+                catch (Exception ex) when (!(ex is OperationCanceledException && token.IsCancellationRequested))
+                {
+                    SharedStatic.InstanceLogger.LogWarning(
+                        "[PerfectWorldManager] Remote launcher AllFiles.xml probe failed for {Cdn}: {Msg}", cdn, ex.Message);
+                }
+            }
+
+            if (manifest == null)
+                return (null, null);
+
+            string suffix = $"/{_config.AppId}/PatcherConfig/PatcherConfig.json";
+            PerfectWorldLauncherFile? patcherConfigFile = manifest.Files.FirstOrDefault(f =>
+                f.Path.EndsWith(suffix, StringComparison.OrdinalIgnoreCase));
+            if (patcherConfigFile == null)
+                return (null, null);
+
+            byte[]? zipBytes = null;
+            foreach (string cdn in OrderUrlsByPreferredHost(_config.LauncherCdnUrls))
+            {
+                string zipUrl = _config.BuildLauncherFileZipUrl(cdn, versionDir, patcherConfigFile.Path);
+                try
+                {
+                    zipBytes = await GetBytesWithTimeoutAsync(zipUrl, token).ConfigureAwait(false);
+                    RememberSuccessfulHost(zipUrl);
+                    break;
+                }
+                catch (Exception ex) when (!(ex is OperationCanceledException && token.IsCancellationRequested))
+                {
+                    SharedStatic.InstanceLogger.LogWarning(
+                        "[PerfectWorldManager] Remote PatcherConfig.json.zip probe failed for {Cdn}: {Msg}", cdn, ex.Message);
+                }
+            }
+
+            if (zipBytes == null)
+                return (null, null);
+
+            byte[] jsonBytes = PerfectWorldZipUtility.ExtractSingleEntry(zipBytes, "PatcherConfig.json");
+            string json = Encoding.UTF8.GetString(jsonBytes);
+
+            string? appId = PerfectWorldJson.TryGetString(json, "appId")?.Trim();
+            if (!string.IsNullOrEmpty(appId) &&
+                !string.Equals(appId, _config.AppId, StringComparison.OrdinalIgnoreCase))
+            {
+                SharedStatic.InstanceLogger.LogWarning(
+                    "[PerfectWorldManager] Remote PatcherConfig.json appId mismatch: expected {Expected}, got {Actual}.",
+                    _config.AppId, appId);
+                return (null, null);
+            }
+
+            string? declaredBranch = PerfectWorldJson.TryGetString(json, "branchName")?.Trim();
+            if (!PerfectWorldGameConfig.IsValidBranchName(declaredBranch))
+                declaredBranch = null;
+
+            string[] rawUrls = PerfectWorldJson.TryGetStringArray(json, "gameResUrl");
+            var validUrls = new List<string>(rawUrls.Length);
+            foreach (string raw in rawUrls)
+            {
+                if (Uri.TryCreate(raw, UriKind.Absolute, out Uri? uri) &&
+                    uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) &&
+                    string.IsNullOrEmpty(uri.Query))
+                {
+                    validUrls.Add(uri.AbsoluteUri.TrimEnd('/'));
+                }
+            }
+
+            return (declaredBranch, validUrls.Count > 0 ? [.. validUrls] : null);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            SharedStatic.InstanceLogger.LogWarning(
+                "[PerfectWorldManager] Remote launcher PatcherConfig probe failed: {Msg}", ex.Message);
+            return (null, null);
+        }
+    }
+
+    private async Task<string> GetStringWithTimeoutAsync(string url, CancellationToken token)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(MetadataRequestTimeout);
+        return await ApiResponseHttpClient.GetStringAsync(url, deadline.Token).ConfigureAwait(false);
+    }
+
+    private async Task<byte[]> GetBytesWithTimeoutAsync(string url, CancellationToken token)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(MetadataRequestTimeout);
+        return await ApiResponseHttpClient.GetByteArrayAsync(url, deadline.Token).ConfigureAwait(false);
+    }
+
+    private void RememberSuccessfulHost(string url)
+    {
+        if (Uri.TryCreate(url, UriKind.Absolute, out Uri? uri) && !string.IsNullOrEmpty(uri.Host))
+            Volatile.Write(ref _lastSuccessfulHost, uri.Host);
+    }
+
+    private string[] OrderUrlsByPreferredHost(string[] urls)
+    {
+        string? preferred = Volatile.Read(ref _lastSuccessfulHost);
+        if (string.IsNullOrEmpty(preferred) || urls.Length <= 1) return urls;
+        return urls
+            .OrderByDescending(u => Uri.TryCreate(u, UriKind.Absolute, out Uri? uri) &&
+                                    uri.Host.Equals(preferred, StringComparison.OrdinalIgnoreCase))
+            .ToArray();
     }
 
     /// <summary>
@@ -275,6 +537,15 @@ public partial class PerfectWorldGameManager : GameManagerBase
         GameVersion? apiGameVersion = remote != null && !string.IsNullOrEmpty(remote.ResVersion)
             ? new GameVersion(remote.ResVersion)
             : null;
+        GameVersion preloadGameVersion = GameVersion.Empty;
+        string? preloadBranch = null;
+        if (remote is { HasActivePreRelease: true } && apiGameVersion.HasValue &&
+            GameVersion.TryParse(remote.PreReleaseVersion, out GameVersion parsedPreload) &&
+            parsedPreload > apiGameVersion.Value)
+        {
+            preloadGameVersion = parsedPreload;
+            preloadBranch = remote.PreReleaseBranch;
+        }
 
         lock (_initSync)
         {
@@ -290,7 +561,11 @@ public partial class PerfectWorldGameManager : GameManagerBase
             if (!string.IsNullOrEmpty(CurrentGameInstallPath))
                 CurrentGameVersion = localGameVersion;
             if (apiGameVersion.HasValue)
+            {
                 ApiGameVersion = apiGameVersion.Value;
+                ApiPreloadGameVersion = preloadGameVersion;
+                _preloadBranch = preloadBranch;
+            }
             _launcherHasUpdate = launcherHasUpdate;
 
             _isInitialized = true;
@@ -329,12 +604,13 @@ public partial class PerfectWorldGameManager : GameManagerBase
         {
             // Fetch the remote launcher Version.ini (the vendor's own self-update descriptor).
             byte[]? remoteBytes = null;
-            foreach (string cdn in _config.LauncherCdnUrls)
+            foreach (string cdn in OrderUrlsByPreferredHost(_config.LauncherCdnUrls))
             {
                 try
                 {
                     string url = _config.BuildLauncherVersionIniUrl(cdn);
-                    remoteBytes = await ApiResponseHttpClient.GetByteArrayAsync(url, token).ConfigureAwait(false);
+                    remoteBytes = await GetBytesWithTimeoutAsync(url, token).ConfigureAwait(false);
+                    RememberSuccessfulHost(url);
                     break;
                 }
                 catch (Exception ex) when (!(ex is OperationCanceledException && token.IsCancellationRequested))
@@ -517,6 +793,12 @@ public partial class PerfectWorldGameManager : GameManagerBase
             localVersion);
     }
 
+    internal void SetGamePathSynchronously(string gamePath)
+    {
+        CurrentGameInstallPath = gamePath;
+        Volatile.Write(ref _localVersionProbeDone, 0);
+    }
+
     protected override void SetGamePathInner(string gamePath)
     {
         CurrentGameInstallPath = gamePath;
@@ -578,6 +860,40 @@ public partial class PerfectWorldGameManager : GameManagerBase
 
     protected override Task<string?> FindExistingInstallPathAsyncInner(CancellationToken token)
     {
+        if (!OperatingSystem.IsWindows() || _config.RegistryInstallLocations.Length == 0)
+            return Task.FromResult<string?>(null);
+
+        foreach ((string subKey, string valueName) in _config.RegistryInstallLocations)
+        {
+            if (string.IsNullOrWhiteSpace(subKey) || string.IsNullOrWhiteSpace(valueName))
+                continue;
+
+            foreach (RegistryKey hive in new[] { Registry.LocalMachine, Registry.CurrentUser })
+            {
+                try
+                {
+                    using RegistryKey? key = hive.OpenSubKey(subKey);
+                    string? raw = key?.GetValue(valueName) as string;
+                    if (string.IsNullOrWhiteSpace(raw)) continue;
+
+                    string candidate = raw.Trim().Trim('"');
+                    if (Directory.Exists(candidate) &&
+                        File.Exists(Path.Combine(candidate, _config.GameExecutableRelativePath)))
+                    {
+                        SharedStatic.InstanceLogger?.LogInformation(
+                            "[PerfectWorldManager] Auto-discovered existing install path from registry ({SubKey}): {Path}",
+                            subKey, candidate);
+                        return Task.FromResult<string?>(candidate);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    SharedStatic.InstanceLogger?.LogDebug(
+                        "[PerfectWorldManager] Registry probe failed for {SubKey}: {Msg}", subKey, ex.Message);
+                }
+            }
+        }
+
         return Task.FromResult<string?>(null);
     }
 

@@ -30,15 +30,31 @@ public sealed class PerfectWorldRemoteConfig
     /// </summary>
     /// <remarks>
     ///     This is how a <c>pw_sdk</c> title announces a resource-branch move (异环/NTE 1.4: <c>publish_PC</c> →
-    ///     <c>PC_140</c>): the old branch keeps serving its last <c>config.xml</c> forever, so a client that only ever
-    ///     reads the branch it was configured with stays frozen on the previous version. The official patcher follows
-    ///     this declaration (its log shows <c>"LocalBranch":"publish_PC" … "RemoteBranch":"PC_140"</c>).
+    ///     <c>PC_140</c>; 1.5: <c>PC_140</c> → <c>PC_150</c>): the old branch keeps serving its last <c>config.xml</c>
+    ///     forever, so a client that only ever reads the branch it was configured with stays frozen on the previous
+    ///     version. The official patcher follows this declaration (its log shows
+    ///     <c>"LocalBranch":"publish_PC" … "RemoteBranch":"PC_140"</c>).
     /// </remarks>
     public string ResourceBranch { get; init; } = string.Empty;
 
+    /// <summary>Pre-download advertisement status from <c>&lt;PreReleaseStatus&gt;</c> (active when <c>"start"</c>).</summary>
+    public string PreReleaseStatus { get; init; } = string.Empty;
+
+    /// <summary>Target resource branch advertised for pre-download (<c>&lt;PreReleaseBranch&gt;</c>, e.g. <c>PC_150</c>).</summary>
+    public string PreReleaseBranch { get; init; } = string.Empty;
+
+    /// <summary>Target resource version advertised for pre-download (<c>&lt;PreReleaseVersion&gt;</c>, e.g. <c>1.5.0</c>).</summary>
+    public string PreReleaseVersion { get; init; } = string.Empty;
+
+    /// <summary>True when <c>config.xml</c> actively advertises an open preload on a valid branch.</summary>
+    public bool HasActivePreRelease =>
+        string.Equals(PreReleaseStatus, "start", StringComparison.OrdinalIgnoreCase) &&
+        PerfectWorldGameConfig.IsValidBranchName(PreReleaseBranch) &&
+        !string.IsNullOrEmpty(PreReleaseVersion);
+
     public static PerfectWorldRemoteConfig Parse(string xml)
     {
-        var root = XDocument.Parse(xml).Root
+        var root = XDocument.Parse(xml.TrimStart('\uFEFF')).Root
                    ?? throw new InvalidOperationException("config.xml has no root element.");
 
         string? extraValue(string name) => FindFirst(root, name)?.Value?.Trim();
@@ -47,13 +63,16 @@ public sealed class PerfectWorldRemoteConfig
 
         return new PerfectWorldRemoteConfig
         {
-            ResVersion     = extraValue("ResVersion") ?? string.Empty,
-            ResSize        = resSize,
-            Hash           = extraValue("Hash") ?? string.Empty,
-            ListHash       = extraValue("listHash") ?? string.Empty,
-            DiffHash       = extraValue("diffHash") ?? string.Empty,
-            ResourceBranch = PerfectWorldJson.TryGetStringFromBase64(extraValue("ResConfig"), "branchName")?.Trim()
-                             ?? string.Empty
+            ResVersion        = extraValue("ResVersion") ?? string.Empty,
+            ResSize           = resSize,
+            Hash              = extraValue("Hash") ?? string.Empty,
+            ListHash          = extraValue("listHash") ?? string.Empty,
+            DiffHash          = extraValue("diffHash") ?? string.Empty,
+            ResourceBranch    = PerfectWorldJson.TryGetStringFromBase64(extraValue("ResConfig"), "branchName")?.Trim()
+                                ?? string.Empty,
+            PreReleaseStatus  = extraValue("PreReleaseStatus") ?? string.Empty,
+            PreReleaseBranch  = extraValue("PreReleaseBranch") ?? string.Empty,
+            PreReleaseVersion = extraValue("PreReleaseVersion") ?? string.Empty
         };
     }
 

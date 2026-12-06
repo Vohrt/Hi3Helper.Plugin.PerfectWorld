@@ -34,6 +34,9 @@ public partial class PerfectWorldGameInstaller
         public long ToDownloadZipBytes => ToDownload.Sum(f => f.ZipSize);
     }
 
+    internal Task<PerfectWorldLauncherManifest> GetLauncherManifestForIntegrityAsync(CancellationToken token)
+        => GetLauncherManifestAsync(token);
+
     /// <summary>
     ///     Fetches and parses the vendor launcher self-update manifest (<c>Version.ini</c> → <c>AllFiles.xml</c>),
     ///     trying every configured launcher CDN root.
@@ -99,7 +102,7 @@ public partial class PerfectWorldGameInstaller
             token.ThrowIfCancellationRequested();
             totalZip += file.ZipSize;
 
-            string destPath = Path.Combine(launcherRoot, file.Path.Replace('/', Path.DirectorySeparatorChar));
+            string destPath = PerfectWorldDownloadSpace.ResolveSafePath(launcherRoot, file.Path);
 
             bool ok;
             if (!File.Exists(destPath))
@@ -194,7 +197,7 @@ public partial class PerfectWorldGameInstaller
         }
         finally
         {
-            ForceDeleteFile(zipTemp);
+            DeleteTempFileWithIdentity(zipTemp);
             ForceDeleteFile(inflateTemp);
         }
     }
@@ -217,7 +220,8 @@ public partial class PerfectWorldGameInstaller
             string url = config.BuildLauncherFileZipUrl(config.LauncherCdnUrls[cdnIndex], versionDir, file.Path);
             try
             {
-                await DownloadFileAsync(url, tempPath, file.ZipSize, token, onBytes, reported).ConfigureAwait(false);
+                await DownloadFileAsync(url, tempPath, file.ZipSize, file.ZipMd5, token, onBytes, reported)
+                    .ConfigureAwait(false);
                 return;
             }
             catch (Exception ex) when (!(ex is OperationCanceledException && token.IsCancellationRequested))

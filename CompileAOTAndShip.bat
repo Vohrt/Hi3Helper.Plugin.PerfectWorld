@@ -27,10 +27,12 @@ if "%gameChoice%" == "" (
 if "%gameChoice%" == "1" (
   echo Selected game plugin: NTE ^(Hi3Helper.Plugin.NTE^)
   set _pluginName=Hi3Helper.Plugin.NTE
+  set _gameShort=NTE
   goto :CompileSpeedPreference
 ) else if "%gameChoice%" == "2" (
   echo Selected game plugin: P5X ^(Hi3Helper.Plugin.P5X^)
   set _pluginName=Hi3Helper.Plugin.P5X
+  set _gameShort=P5X
   goto :CompileSpeedPreference
 )
 
@@ -122,13 +124,25 @@ if "%_isRemoveSymbol%" == "true" (
 :StartIndexing
 %indexerToolPath% %outputDirPath% || goto :Error
 
+:RunVerificationGates
+echo Running package content and native ABI verification gates...
+if "%_isRemoveSymbol%" == "false" (
+  powershell -NoProfile -ExecutionPolicy Bypass -File "%currentPath%scripts\Test-PerfectWorldPackage.ps1" -PublishDir "%outputDirPath%" -Game %_gameShort% -AllowSymbols || goto :Error
+) else (
+  powershell -NoProfile -ExecutionPolicy Bypass -File "%currentPath%scripts\Test-PerfectWorldPackage.ps1" -PublishDir "%outputDirPath%" -Game %_gameShort% || goto :Error
+)
+powershell -NoProfile -ExecutionPolicy Bypass -File "%currentPath%scripts\Test-PerfectWorldNativePlugin.ps1" -DllPath "%outputDirPath%\%_gameShort%.dll" -Game %_gameShort% || goto :Error
+
 goto :CompileSuccess
 
 :Error
-echo An error has occurred while performing compilation with error status: %errorlevel%
+set _exitCode=%errorlevel%
+if "%_exitCode%" == "0" set _exitCode=1
+echo An error has occurred while performing compilation with error status: %_exitCode%
 goto :End
 
 :CompileSuccess
+set _exitCode=0
 echo The plugin has been compiled successfully!
 echo Go to this path to see the compile output:
 echo   %outputBaseDirPath%
@@ -140,3 +154,4 @@ if "%entryArg%" == "" (
     pause | echo Press any key to exit...
 )
 cd "%currentPath%"
+exit /b %_exitCode%

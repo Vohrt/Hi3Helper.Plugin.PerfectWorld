@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Hi3Helper.Plugin.Core;
@@ -18,62 +19,186 @@ namespace Hi3Helper.PerfectWorld.Core.Management;
 public partial class PerfectWorldGameInstaller
 {
     private List<PerfectWorldPatchEntry>? _cachedPatches;
-    private string? _cachedPatchesVersion;
+    private string? _cachedPatchesKey;
 
     /// <summary>Serialises lastdiff (re)fetches so concurrent callers don't each download+decode the same patch list.</summary>
     private readonly SemaphoreSlim _patchManifestLock = new(1, 1);
 
-    // The managed HDiffPatch applier keeps some process-wide static state and each apply can allocate large
-    // buffers for multi-GB paks, so applies are serialised while downloads stay parallel.
+    // Serialises HDiffPatch applies so multi-GB paks do not contend on disk/RAM while downloads stay parallel.
     private readonly SemaphoreSlim _patchApplyLock = new(1, 1);
 
+    internal readonly record struct ContentNode(string Md5, long Size);
+
+    internal sealed record PatchRoute(
+        ContentNode SourceNode,
+        List<PerfectWorldPatchEntry> Steps,
+        long NetworkBytes);
+
     /// <summary>
-    ///     A per-file update action: either apply a binary <see cref="PerfectWorldPatchEntry"/> delta on top of the local
-    ///     file, or fully (re)download the content-addressed target.
+    ///     Directed HDiffPatch graph supporting Dijkstra minimum-remaining-network-bytes chain search (e.g.
+    ///     <c>1.4.18 → 1.5.0 [cached preload] → 1.5.3 [hotfix]</c>).
     /// </summary>
+    internal sealed class PerfectWorldPatchGraph
+    {
+        private readonly Dictionary<ContentNode, List<PerfectWorldPatchEntry>> _incomingByTarget = new();
+
+        public PerfectWorldPatchGraph(IEnumerable<PerfectWorldPatchEntry> patches)
+        {
+            var dedup = new Dictionary<(ContentNode Old, ContentNode New), PerfectWorldPatchEntry>();
+            foreach (PerfectWorldPatchEntry p in patches)
+            {
+                if (p.PatchSize <= 0 || p.OldSize < 0 || p.NewSize < 0) continue;
+                var oldNode = new ContentNode(p.OldMd5.ToLowerInvariant(), p.OldSize);
+                var newNode = new ContentNode(p.NewMd5.ToLowerInvariant(), p.NewSize);
+                if (oldNode == newNode) continue;
+
+                var key = (oldNode, newNode);
+                if (!dedup.TryGetValue(key, out PerfectWorldPatchEntry? existing) || p.PatchSize < existing.PatchSize)
+                    dedup[key] = p;
+            }
+
+            foreach (PerfectWorldPatchEntry p in dedup.Values)
+            {
+                var target = new ContentNode(p.NewMd5.ToLowerInvariant(), p.NewSize);
+                if (!_incomingByTarget.TryGetValue(target, out List<PerfectWorldPatchEntry>? list))
+                    _incomingByTarget[target] = list = [];
+                list.Add(p);
+            }
+        }
+
+        public bool HasIncomingEdges(string md5, long size) =>
+            _incomingByTarget.ContainsKey(new ContentNode(md5.ToLowerInvariant(), size));
+
+        /// <summary>
+        ///     Runs reverse Dijkstra from (<paramref name="targetMd5"/>, <paramref name="targetSize"/>) to find the
+        ///     patch chain starting at any node satisfying <paramref name="isAvailableSource"/> with the smallest
+        ///     total <paramref name="edgeCost"/> strictly below <paramref name="maxExclusiveCost"/>.
+        /// </summary>
+        public PatchRoute? FindRoute(
+            string targetMd5,
+            long targetSize,
+            Func<ContentNode, bool> isAvailableSource,
+            Func<PerfectWorldPatchEntry, long> edgeCost,
+            long maxExclusiveCost,
+            int maxHops = 12)
+        {
+            var target = new ContentNode(targetMd5.ToLowerInvariant(), targetSize);
+            if (!_incomingByTarget.ContainsKey(target)) return null;
+
+            var dist = new Dictionary<ContentNode, long> { [target] = 0 };
+            var nextEdge = new Dictionary<ContentNode, PerfectWorldPatchEntry>();
+            var queue = new PriorityQueue<(ContentNode Node, int Depth), long>();
+            queue.Enqueue((target, 0), 0);
+
+            while (queue.TryDequeue(out var state, out long currentCost))
+            {
+                ContentNode current = state.Node;
+                if (currentCost >= maxExclusiveCost)
+                    break;
+
+                if (dist.TryGetValue(current, out long bestKnown) && currentCost > bestKnown)
+                    continue;
+
+                if (current != target && isAvailableSource(current))
+                {
+                    var steps = new List<PerfectWorldPatchEntry>(state.Depth);
+                    ContentNode cursor = current;
+                    while (cursor != target)
+                    {
+                        PerfectWorldPatchEntry edge = nextEdge[cursor];
+                        steps.Add(edge);
+                        cursor = new ContentNode(edge.NewMd5.ToLowerInvariant(), edge.NewSize);
+                    }
+
+                    return new PatchRoute(current, steps, currentCost);
+                }
+
+                if (state.Depth >= maxHops) continue;
+                if (!_incomingByTarget.TryGetValue(current, out List<PerfectWorldPatchEntry>? incoming)) continue;
+
+                foreach (PerfectWorldPatchEntry edge in incoming)
+                {
+                    var prev = new ContentNode(edge.OldMd5.ToLowerInvariant(), edge.OldSize);
+                    long stepCost = Math.Max(0, edgeCost(edge));
+                    long candidateCost = currentCost + stepCost;
+                    if (candidateCost >= maxExclusiveCost) continue;
+
+                    if (!dist.TryGetValue(prev, out long prevBest) || candidateCost < prevBest)
+                    {
+                        dist[prev] = candidateCost;
+                        nextEdge[prev] = edge;
+                        queue.Enqueue((prev, state.Depth + 1), candidateCost);
+                    }
+                }
+            }
+
+            return null;
+        }
+    }
+
     private readonly struct UpdatePlan
     {
         public required PerfectWorldResEntry Entry { get; init; }
-        public PerfectWorldPatchEntry? Patch { get; init; }
-        public bool IsDelta => Patch != null;
+        public PatchRoute? Route { get; init; }
+        public long PlannedTransferBytes { get; init; }
+        public bool IsDelta => Route != null && Route.Steps.Count > 0;
 
-        public static UpdatePlan Delta(PerfectWorldResEntry entry, PerfectWorldPatchEntry patch) =>
-            new() { Entry = entry, Patch = patch };
+        public static UpdatePlan Delta(PerfectWorldResEntry entry, PatchRoute route) =>
+            new() { Entry = entry, Route = route, PlannedTransferBytes = route.NetworkBytes };
 
-        public static UpdatePlan Full(PerfectWorldResEntry entry) =>
-            new() { Entry = entry };
+        public static UpdatePlan Full(PerfectWorldResEntry entry, long plannedTransferBytes) =>
+            new() { Entry = entry, PlannedTransferBytes = plannedTransferBytes };
     }
 
+    private Dictionary<string, (long Size, string Md5)>? TryLoadLocalResListIndex(string installPath)
+        => PerfectWorldPatcherState.TryReadLocalResListIndex(installPath, Manager.Config);
+
     /// <summary>
-    ///     Fetches and decodes the incremental <c>lastdiff</c> manifest for the current remote resource version
-    ///     (cached). The blob is served raw (PatcherXML0) but a zip-wrapped variant is tolerated too.
+    ///     Fetches and decodes the incremental <c>lastdiff</c> manifest for the active branch, preferring any
+    ///     <c>lastdiff.bin</c> already extracted from <c>ResList.bin.zip</c> and anchoring its decrypted bytes
+    ///     against <c>config.xml</c>'s <c>diffHash</c>.
     /// </summary>
-    private async Task<List<PerfectWorldPatchEntry>> GetPatchManifestAsync(PerfectWorldRemoteConfig remote,
+    private Task<List<PerfectWorldPatchEntry>> GetPatchManifestAsync(PerfectWorldRemoteConfig remote,
         CancellationToken token)
+        => GetPatchManifestForBranchAsync(remote, Manager.EffectiveGameResBranch, token);
+
+    private async Task<List<PerfectWorldPatchEntry>> GetPatchManifestForBranchAsync(
+        PerfectWorldRemoteConfig remote, string branch, CancellationToken token, byte[]? bundledLastDiffBin = null)
     {
-        if (_cachedPatches != null && _cachedPatchesVersion == remote.ResVersion)
+        string cacheKey = $"{branch}|{remote.ResVersion}";
+        if (_cachedPatches != null && _cachedPatchesKey == cacheKey)
             return _cachedPatches;
 
         await _patchManifestLock.WaitAsync(token).ConfigureAwait(false);
         try
         {
-            // Re-check under the lock: a concurrent caller may have populated the cache while we waited.
-            if (_cachedPatches != null && _cachedPatchesVersion == remote.ResVersion)
+            if (_cachedPatches != null && _cachedPatchesKey == cacheKey)
                 return _cachedPatches;
 
             PerfectWorldGameConfig config = Manager.Config;
-            byte[] raw = await DownloadBytesWithFallbackAsync(
-                cdn => config.BuildLastDiffUrl(cdn, Manager.EffectiveGameResBranch, remote.ResVersion), token).ConfigureAwait(false);
 
-            byte[] bin = LooksLikeZip(raw) ? ExtractZipEntry(raw, "lastdiff.bin") : raw;
-            string xml = PatcherXml0.DecodeToXml(bin, config.AppId);
+            byte[]? bin = bundledLastDiffBin;
+            if (bin == null && _cachedBundledLastDiffKey == cacheKey && _cachedBundledLastDiffBin != null)
+                bin = _cachedBundledLastDiffBin;
+
+            if (bin == null)
+            {
+                byte[] raw = await DownloadBytesWithFallbackAsync(
+                    cdn => config.BuildLastDiffUrl(cdn, branch, remote.ResVersion), token).ConfigureAwait(false);
+                bin = LooksLikeZip(raw) ? ExtractZipEntry(raw, "lastdiff.bin") : raw;
+            }
+
+            byte[] xmlBytes = PatcherXml0.DecodeToBytes(bin, config.AppId);
+            ValidateManifestHash(xmlBytes, remote.DiffHash, $"lastdiff.bin ({cacheKey})");
+            string xml = Encoding.UTF8.GetString(xmlBytes);
+
             List<PerfectWorldPatchEntry> entries = PerfectWorldManifest.ParsePatchList(xml);
 
             SharedStatic.InstanceLogger.LogInformation(
-                "[PerfectWorldInstaller] lastdiff {Version}: {Count} patch entries.", remote.ResVersion, entries.Count);
+                "[PerfectWorldInstaller] lastdiff {Key}: {Count} patch entries.", cacheKey, entries.Count);
 
             _cachedPatches = entries;
-            _cachedPatchesVersion = remote.ResVersion;
+            _cachedPatchesKey = cacheKey;
             return entries;
         }
         finally
@@ -82,16 +207,7 @@ public partial class PerfectWorldGameInstaller
         }
     }
 
-    /// <summary>
-    ///     Builds a best-effort lookup used by the update <em>size estimate</em>: for each target file (keyed by its
-    ///     content id <c>NewMd5</c>) it records, per source file size (<c>OldSize</c>), the smallest available
-    ///     HDiffPatch delta size. This lets <see cref="GetGameDownloadedSizeAsyncInner"/> cost a changed multi-GB pak
-    ///     at its small patch size instead of a full re-download, matching what <see cref="DeltaUpdateAsync"/> really
-    ///     transfers. Returns <see langword="null"/> if the patch manifest can't be obtained (caller then falls back
-    ///     to plain size-only accounting).
-    /// </summary>
-    private async Task<Dictionary<string, Dictionary<long, long>>?> TryBuildPatchSavingsIndexAsync(
-        CancellationToken token)
+    private async Task<PerfectWorldPatchGraph?> TryBuildPatchGraphAsync(CancellationToken token)
     {
         try
         {
@@ -100,40 +216,56 @@ public partial class PerfectWorldGameInstaller
                 return null;
 
             List<PerfectWorldPatchEntry> patches = await GetPatchManifestAsync(remote, token).ConfigureAwait(false);
-
-            var index = new Dictionary<string, Dictionary<long, long>>(StringComparer.OrdinalIgnoreCase);
-            foreach (PerfectWorldPatchEntry p in patches)
-            {
-                if (!index.TryGetValue(p.NewMd5, out Dictionary<long, long>? byOldSize))
-                    index[p.NewMd5] = byOldSize = new Dictionary<long, long>();
-
-                if (!byOldSize.TryGetValue(p.OldSize, out long existing) || p.PatchSize < existing)
-                    byOldSize[p.OldSize] = p.PatchSize;
-            }
-
-            return index;
+            return new PerfectWorldPatchGraph(patches);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (!(ex is OperationCanceledException && token.IsCancellationRequested))
         {
             SharedStatic.InstanceLogger.LogWarning(
-                "[PerfectWorldInstaller] Patch index for size estimate unavailable ({Msg}); reporting full transfer sizes.",
+                "[PerfectWorldInstaller] Patch graph for size estimate unavailable ({Msg}); reporting full transfer sizes.",
                 ex.Message);
             return null;
         }
     }
 
+    private long? EstimateBestPatchTransferBytes(string installPath, PerfectWorldResEntry entry,
+        long localSize, string? knownOldMd5, PerfectWorldPatchGraph patchGraph)
+    {
+        if (HasPreloadCacheFileWithSize(installPath, entry.Md5, entry.FileSize))
+            return 0;
+
+        PatchRoute? route = patchGraph.FindRoute(
+            entry.Md5,
+            entry.FileSize,
+            isAvailableSource: node =>
+            {
+                if (HasPreloadCacheFileWithSize(installPath, node.Md5, node.Size))
+                    return true;
+                if (knownOldMd5 != null)
+                    return node.Size == localSize &&
+                           node.Md5.Equals(knownOldMd5, StringComparison.OrdinalIgnoreCase);
+                return node.Size == localSize;
+            },
+            edgeCost: p => HasPreloadCacheFileWithSize(installPath, p.PatchMd5, p.PatchSize)
+                ? 0
+                : p.PatchSize,
+            maxExclusiveCost: entry.FileSize);
+
+        return route?.NetworkBytes;
+    }
+
     /// <summary>
-    ///     Incremental update path. Every changed file is brought to the target manifest state by applying an
-    ///     HDiffPatch delta when a matching (oldMd5 → newMd5) patch smaller than a full download exists; otherwise
-    ///     the target is downloaded whole. Any per-file delta failure transparently falls back to a full download,
-    ///     and if the whole <c>lastdiff</c> manifest is unavailable the classic full-file reconcile is used.
+    ///     Incremental update path supporting multi-hop HDiffPatch chains (via Dijkstra shortest remaining network
+    ///     bytes), verified preload cache reuse, local manifest fast planning, disk-space pre-flight checks, hybrid
+    ///     pak range extraction, and full post-download/post-patch MD5 verification.
     /// </summary>
     private async Task DeltaUpdateAsync(InstallProgressDelegate? progressDelegate,
         InstallProgressStateDelegate? progressStateDelegate, CancellationToken token)
     {
         string installPath = EnsureAndGetGamePath();
+        using FileStream dirLock = PerfectWorldDownloadSpace.AcquireDirectoryLock(installPath);
+        PerfectWorldProcessProbe.EnsureNoGameOrLauncherRunning(installPath, Manager.Config);
 
-        // --- Preparing: remote config + target manifest + patch manifest --------------------------------
+        // --- Preparing: remote config + target manifest + patch graph -----------------------------------
         progressStateDelegate?.Invoke(InstallProgressState.Preparing);
 
         PerfectWorldRemoteConfig? remote = await Manager.GetRemoteConfigAsync(true, token).ConfigureAwait(false);
@@ -146,33 +278,24 @@ public partial class PerfectWorldGameInstaller
         if (manifest.Count == 0 && paks.Count == 0)
             throw new IOException("Manifest contained no file entries.");
 
-        List<PerfectWorldPatchEntry> patches;
+        PerfectWorldPatchGraph patchGraph;
         try
         {
-            patches = await GetPatchManifestAsync(remote, token).ConfigureAwait(false);
+            List<PerfectWorldPatchEntry> patches = await GetPatchManifestAsync(remote, token).ConfigureAwait(false);
+            patchGraph = new PerfectWorldPatchGraph(patches);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (!(ex is OperationCanceledException && token.IsCancellationRequested))
         {
             SharedStatic.InstanceLogger.LogWarning(
                 "[PerfectWorldInstaller] lastdiff unavailable ({Msg}); using full-file reconcile.", ex.Message);
-            await ReconcileToManifestAsync(progressDelegate, progressStateDelegate, verifyHash: true, token)
-                .ConfigureAwait(false);
+            await ReconcileToManifestAsync(progressDelegate, progressStateDelegate, verifyHash: true, token,
+                lockHeld: true).ConfigureAwait(false);
             return;
         }
 
-        // Index candidate patches by target content id, then by source content id.
-        var patchByNew = new Dictionary<string, Dictionary<string, PerfectWorldPatchEntry>>(StringComparer.OrdinalIgnoreCase);
-        foreach (PerfectWorldPatchEntry p in patches)
-        {
-            if (!patchByNew.TryGetValue(p.NewMd5, out Dictionary<string, PerfectWorldPatchEntry>? byOld))
-                patchByNew[p.NewMd5] = byOld = new Dictionary<string, PerfectWorldPatchEntry>(StringComparer.OrdinalIgnoreCase);
-            byOld[p.OldMd5] = p;
-        }
+        Dictionary<string, (long Size, string Md5)>? localIndex = TryLoadLocalResListIndex(installPath);
 
-        // --- Verify: classify each manifest entry (up-to-date / delta / full) ---------------------------
-        // Fetch the launcher self-update manifest up-front so the verify total is fixed before hashing begins. The
-        // delta-update verify hashes every existing file (potentially tens of GB), so a live "Verifying: X / Y" count
-        // is essential feedback here rather than a count that stays frozen for the whole phase.
+        // --- Verify: classify each manifest entry (up-to-date / delta route / full) ---------------------
         PerfectWorldLauncherManifest launcherManifest =
             await GetLauncherManifestAsync(token).ConfigureAwait(false);
 
@@ -190,78 +313,158 @@ public partial class PerfectWorldGameInstaller
             {
                 try
                 {
-                    string localPath = Path.Combine(installPath,
-                        entry.Filename.Replace('/', Path.DirectorySeparatorChar));
+                    string localPath = PerfectWorldDownloadSpace.ResolveSafePath(installPath, entry.Filename);
 
                     bool exists = File.Exists(localPath);
-                    if (exists && new FileInfo(localPath).Length == entry.FileSize &&
-                        await CheckMd5Async(localPath, entry.Md5, ct).ConfigureAwait(false))
+                    long localSize = exists ? new FileInfo(localPath).Length : -1;
+
+                    // Fast path: unchanged file whose size AND local PatcherSDK ResList.xml agree with target.
+                    if (exists && localSize == entry.FileSize)
                     {
-                        return; // already at target
+                        if (localIndex != null &&
+                            localIndex.TryGetValue(entry.Filename, out var oldRec) &&
+                            oldRec.Size == entry.FileSize &&
+                            oldRec.Md5.Equals(entry.Md5, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return;
+                        }
+
+                        if (await CheckMd5Async(localPath, entry.Md5, ct).ConfigureAwait(false))
+                        {
+                            return; // already at target
+                        }
                     }
 
-                    if (exists &&
-                        patchByNew.TryGetValue(entry.Md5, out Dictionary<string, PerfectWorldPatchEntry>? byOld) &&
-                        byOld.Count > 0)
+                    // If the target full file is already cached from preload, skip delta entirely.
+                    if (HasPreloadCacheFileWithSize(installPath, entry.Md5, entry.FileSize))
                     {
-                        string localMd5 = await ComputeMd5Async(localPath, ct).ConfigureAwait(false);
-                        if (byOld.TryGetValue(localMd5, out PerfectWorldPatchEntry? patch) &&
-                            patch.NewSize == entry.FileSize &&
-                            patch.PatchSize < entry.FileSize) // only worthwhile if the patch is smaller than a full fetch
+                        plans.Add(UpdatePlan.Full(entry, plannedTransferBytes: 0));
+                        return;
+                    }
+
+                    // Search multi-hop patch route when incoming patches exist for this target.
+                    if (patchGraph.HasIncomingEdges(entry.Md5, entry.FileSize))
+                    {
+                        string? verifiedLocalMd5 = null;
+                        if (exists)
                         {
-                            plans.Add(UpdatePlan.Delta(entry, patch));
+                            // If local ResList.xml predicts the old MD5 and a cheaper route exists from it, verify
+                            // only when needed (still cryptographically confirming source MD5 before patching).
+                            if (localIndex != null &&
+                                localIndex.TryGetValue(entry.Filename, out var prior) &&
+                                prior.Size == localSize &&
+                                await CheckMd5Async(localPath, prior.Md5, ct).ConfigureAwait(false))
+                            {
+                                verifiedLocalMd5 = prior.Md5.ToLowerInvariant();
+                            }
+                            else
+                            {
+                                verifiedLocalMd5 = await ComputeMd5Async(localPath, ct).ConfigureAwait(false);
+                            }
+                        }
+
+                        PatchRoute? route = patchGraph.FindRoute(
+                            entry.Md5,
+                            entry.FileSize,
+                            isAvailableSource: node =>
+                                HasPreloadCacheFileWithSize(installPath, node.Md5, node.Size) ||
+                                (verifiedLocalMd5 != null &&
+                                 node.Size == localSize &&
+                                 node.Md5.Equals(verifiedLocalMd5, StringComparison.OrdinalIgnoreCase)),
+                            edgeCost: p => HasPreloadCacheFileWithSize(installPath, p.PatchMd5, p.PatchSize)
+                                ? 0
+                                : p.PatchSize,
+                            maxExclusiveCost: entry.FileSize);
+
+                        if (route != null && route.Steps.Count > 0)
+                        {
+                            plans.Add(UpdatePlan.Delta(entry, route));
                             return;
                         }
                     }
 
-                    plans.Add(UpdatePlan.Full(entry));
+                    long resumable = GetValidTempResumableBytes(localPath + ".tmp", entry.Md5, entry.FileSize);
+                    plans.Add(UpdatePlan.Full(entry, Math.Max(0, entry.FileSize - resumable)));
                 }
                 finally
                 {
-                    // Report inside a finally so the verify count advances on every classification outcome
-                    // (up-to-date / delta / full), each of which returns from a different point above.
                     ReportVerified(1);
                 }
             }).ConfigureAwait(false);
 
         List<UpdatePlan> planList = plans.ToList();
         int upToDate = manifest.Count - planList.Count;
-        long totalTransfer = planList.Sum(p => p.IsDelta ? p.Patch!.PatchSize : p.Entry.FileSize);
+        long totalTransfer = planList.Sum(p => p.PlannedTransferBytes);
 
-        // Classify packed (pak) archives. Their entries are not individually content-addressable, so a pak whose
-        // files aren't all present+correct is simply re-downloaded whole and re-extracted (no per-entry delta).
-        var paksToDownload = new ConcurrentBag<PerfectWorldPakEntry>();
+        // Classify packed (pak) archives with hybrid range-fetch detection.
+        var pakWorkItems = new ConcurrentBag<PakWorkItem>();
         await Parallel.ForEachAsync(paks,
             new ParallelOptions { MaxDegreeOfParallelism = VerifyParallelism, CancellationToken = token },
             async (pak, ct) =>
             {
-                if (!await IsPakCompleteAsync(pak, installPath, verifyHash: true, ct).ConfigureAwait(false))
-                    paksToDownload.Add(pak);
+                List<PerfectWorldPakFile> missing =
+                    await GetMissingPakEntriesAsync(pak, installPath, verifyHash: true, ct).ConfigureAwait(false);
+                if (missing.Count > 0)
+                    pakWorkItems.Add(CreatePakWorkItem(pak, missing));
 
                 ReportVerified(pak.Files.Count);
             }).ConfigureAwait(false);
 
+        List<PakWorkItem> pakList = pakWorkItems.ToList();
         int pakFilesTotal = paks.Sum(p => p.Files.Count);
-        int pakFilesToDownload = paksToDownload.Sum(p => p.Files.Count);
-        long pakTransfer = paksToDownload.Sum(p => p.FileSize);
+        int pakFilesToUpdate = pakList.Sum(w => w.ReportedFileCount);
+        long pakTransfer = pakList.Sum(w => w.PlannedTransferBytes);
 
-        // The vendor launcher (NTELauncher\) is required at runtime; make sure it is present/up-to-date on updates
-        // too (its self-update manifest may bump versions independently of the game resources).
         LauncherPlan launcherPlan =
             await PrepareLauncherPlanAsync(installPath, token,
                 launcherManifest, () => ReportVerified(1)).ConfigureAwait(false);
 
+        // Pre-flight disk-space check before transferring or patching any bytes.
+        var spaceReqs = new List<PerfectWorldDownloadSpace.SpaceRequirement>(
+            planList.Count + pakList.Count + launcherPlan.ToDownload.Count);
+        foreach (UpdatePlan plan in planList)
+        {
+            string localPath = PerfectWorldDownloadSpace.ResolveSafePath(installPath, plan.Entry.Filename);
+            long existingSize = File.Exists(localPath) ? new FileInfo(localPath).Length : 0;
+            if (plan.IsDelta)
+            {
+                long maxStepPatch = plan.Route!.Steps.Max(s =>
+                    HasPreloadCacheFileWithSize(installPath, s.PatchMd5, s.PatchSize) ? 0 : s.PatchSize);
+                long maxStepOutput = plan.Route.Steps.Max(s => s.NewSize);
+                // Peak extra disk during HDiffPatch apply: patch blob + output file, then both patch & old file freed.
+                long additional = maxStepPatch + maxStepOutput;
+                long reclaimed = maxStepPatch + existingSize + (maxStepOutput - plan.Entry.FileSize);
+                spaceReqs.Add(new PerfectWorldDownloadSpace.SpaceRequirement(additional, Math.Max(0, reclaimed)));
+            }
+            else
+            {
+                spaceReqs.Add(new PerfectWorldDownloadSpace.SpaceRequirement(plan.PlannedTransferBytes, existingSize));
+            }
+        }
+
+        foreach (PakWorkItem pakWork in pakList)
+        {
+            long missingBytes = pakWork.MissingFiles.Sum(f => f.Size);
+            long additional = pakWork.UseRangeFetch ? missingBytes : pakWork.Pak.FileSize + missingBytes;
+            long reclaimed = pakWork.UseRangeFetch ? 0 : pakWork.Pak.FileSize;
+            spaceReqs.Add(new PerfectWorldDownloadSpace.SpaceRequirement(additional, reclaimed));
+        }
+
+        foreach (PerfectWorldLauncherFile lf in launcherPlan.ToDownload)
+            spaceReqs.Add(new PerfectWorldDownloadSpace.SpaceRequirement(lf.ZipSize + lf.Size, lf.ZipSize));
+
+        PerfectWorldDownloadSpace.EnsureSufficientDiskSpace(installPath, spaceReqs);
+
         totalTransfer += pakTransfer + launcherPlan.ToDownloadZipBytes;
         int totalCount = manifest.Count + pakFilesTotal + launcherPlan.TotalCount;
-        int upToDateTotalCount = upToDate + (pakFilesTotal - pakFilesToDownload) + launcherPlan.ExistingCount;
+        int upToDateTotalCount = upToDate + (pakFilesTotal - pakFilesToUpdate) + launcherPlan.ExistingCount;
 
         int deltaCount = planList.Count(p => p.IsDelta);
+        int multiHopCount = planList.Count(p => p.IsDelta && p.Route!.Steps.Count > 1);
         SharedStatic.InstanceLogger.LogInformation(
-            "[PerfectWorldInstaller] Update {Version}: {UpToDate} up-to-date, {Delta} delta, {Full} full, {Paks} paks ({Bytes} bytes).",
-            remote.ResVersion, upToDate, deltaCount, planList.Count - deltaCount, paksToDownload.Count, totalTransfer);
+            "[PerfectWorldInstaller] Update {Version}: {UpToDate} up-to-date, {Delta} delta ({MultiHop} multi-hop), {Full} full, {Paks} paks ({Bytes} bytes).",
+            remote.ResVersion, upToDate, deltaCount, multiHopCount, planList.Count - deltaCount, pakList.Count, totalTransfer);
 
-        // Verification finished: force a final "Verifying: Y / Y" report so the count visibly completes even when the
-        // throttled per-file reports above didn't land on the last value.
         ReportProgress(0, verifyTotalCount, progressDelegate, force: true);
 
         // --- Update: download patches/files and apply ---------------------------------------------------
@@ -273,8 +476,6 @@ public partial class PerfectWorldGameInstaller
                 DownloadedBytes      = 0,
                 TotalCountToDownload = totalCount,
                 DownloadedCount      = upToDateTotalCount,
-                // See the note in ReconcileToManifestAsync: mirror the counts into the state fields so older Collapse
-                // builds (which read StateCount/TotalStateToComplete for the "X / Y" label) show progress too.
                 TotalStateToComplete = totalCount,
                 StateCount           = upToDateTotalCount
             };
@@ -283,9 +484,6 @@ public partial class PerfectWorldGameInstaller
             _activeReportState   = InstallProgressState.Updating;
         }
 
-        // Emit one combined progress+state report up front so the host shows the correct starting "X / Y" count for
-        // the update. ReportProgress drives both delegates (older builds only rebuild that label on the state
-        // delegate — see ReportProgress), keeping the count live instead of frozen at the phase-entry value.
         ReportProgress(0, upToDateTotalCount, progressDelegate, force: true);
 
         long downloadedBytes = 0;
@@ -293,6 +491,7 @@ public partial class PerfectWorldGameInstaller
 
         void AddToTotal(long extra)
         {
+            if (extra <= 0) return;
             lock (_reportLock) _progress.TotalBytesToDownload += extra;
         }
 
@@ -300,8 +499,7 @@ public partial class PerfectWorldGameInstaller
             new ParallelOptions { MaxDegreeOfParallelism = DownloadParallelism, CancellationToken = token },
             async (plan, ct) =>
             {
-                string localPath = Path.Combine(installPath,
-                    plan.Entry.Filename.Replace('/', Path.DirectorySeparatorChar));
+                string localPath = PerfectWorldDownloadSpace.ResolveSafePath(installPath, plan.Entry.Filename);
                 string? dir = Path.GetDirectoryName(localPath);
                 if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
 
@@ -316,28 +514,27 @@ public partial class PerfectWorldGameInstaller
                 {
                     try
                     {
-                        await ApplyDeltaAsync(plan.Entry, plan.Patch!, localPath, ct, Report).ConfigureAwait(false);
+                        await ApplyDeltaRouteAsync(installPath, plan.Entry, plan.Route!, localPath, ct, Report)
+                            .ConfigureAwait(false);
                         done = true;
                     }
-                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    catch (Exception ex) when (!(ex is OperationCanceledException && ct.IsCancellationRequested))
                     {
                         SharedStatic.InstanceLogger.LogWarning(
-                            "[PerfectWorldInstaller] Delta failed for {File} ({Msg}); falling back to full download.",
-                            plan.Entry.Filename, ex.Message);
-                        // The full download transfers the whole file instead of just the patch, so widen the total.
-                        AddToTotal(plan.Entry.FileSize - plan.Patch!.PatchSize);
+                            "[PerfectWorldInstaller] Delta route ({Steps} step(s)) failed for {File} ({Msg}); falling back to full download.",
+                            plan.Route!.Steps.Count, plan.Entry.Filename, ex.Message);
+                        AddToTotal(plan.Entry.FileSize - plan.PlannedTransferBytes);
                     }
                 }
 
                 if (!done)
-                    await DownloadFullAsync(plan.Entry, localPath, ct, Report).ConfigureAwait(false);
+                    await DownloadFullAsync(installPath, plan.Entry, localPath, ct, Report).ConfigureAwait(false);
 
                 int nc = Interlocked.Increment(ref downloadedCount);
                 ReportProgress(Volatile.Read(ref downloadedBytes), nc, progressDelegate, force: true);
             }).ConfigureAwait(false);
 
-        // Bring packed (pak) files up to date too (full re-download + extract of any changed pak).
-        await DownloadPaksAsync(paksToDownload, installPath,
+        await DownloadPaksAsync(pakList, installPath,
             onBytes: delta =>
             {
                 long nb = Interlocked.Add(ref downloadedBytes, delta);
@@ -350,7 +547,6 @@ public partial class PerfectWorldGameInstaller
             },
             token).ConfigureAwait(false);
 
-        // Ensure the vendor launcher is installed/updated alongside the game.
         await DownloadLauncherPlanAsync(launcherPlan, installPath,
             onBytes: delta =>
             {
@@ -367,107 +563,179 @@ public partial class PerfectWorldGameInstaller
         // --- Completion ---------------------------------------------------------------------------------
         ReportProgress(Volatile.Read(ref downloadedBytes), totalCount, progressDelegate, force: true);
 
-        // Refresh the native pw_sdk patcher state to the updated version so the game client accepts the update
-        // (records the new base build as installed, no voice). No-op unless the game opts in via
-        // PerfectWorldGameConfig.WritePatcherState.
         await WritePatcherStateAsync(installPath, remote, bundle, token).ConfigureAwait(false);
 
         Manager.WriteInstalledResVersion(remote.ResVersion);
         Manager.ClearLauncherHasUpdate();
+
+        // Remove consumed preload cache once the update lands (unless a strictly newer preload is already open).
+        if (!remote.HasActivePreRelease)
+            CleanupPreloadCache(installPath);
+
         progressStateDelegate?.Invoke(InstallProgressState.Completed);
 
         SharedStatic.InstanceLogger.LogInformation(
-            "[PerfectWorldInstaller] Incremental update to {Version} complete ({Count} files, {Delta} via delta, {Paks} paks, launcher {Launcher} files).",
-            remote.ResVersion, totalCount, deltaCount, paksToDownload.Count, launcherPlan.TotalCount);
+            "[PerfectWorldInstaller] Incremental update to {Version} complete ({Count} files, {Delta} via delta, {MultiHop} multi-hop, {Paks} paks, launcher {Launcher} files).",
+            remote.ResVersion, totalCount, deltaCount, multiHopCount, pakList.Count, launcherPlan.TotalCount);
     }
 
     /// <summary>
-    ///     Downloads the HDiffPatch delta blob for <paramref name="patch"/>, applies it on top of the existing local
-    ///     file and atomically replaces it. Throws on any verification failure so the caller can fall back to a full
-    ///     download; the local file is left untouched until the patched result is fully verified.
+    ///     Applies a 1-to-N hop HDiffPatch <paramref name="route"/>, reusing verified preload cache blobs when
+    ///     available, verifying every patch blob and intermediate/final output MD5, and atomically replacing
+    ///     <paramref name="localPath"/> only after the final target passes verification.
     /// </summary>
-    private async Task ApplyDeltaAsync(PerfectWorldResEntry entry, PerfectWorldPatchEntry patch, string localPath,
-        CancellationToken token, Action<long> onProgress)
+    private async Task ApplyDeltaRouteAsync(string installPath, PerfectWorldResEntry entry, PatchRoute route,
+        string localPath, CancellationToken token, Action<long> onProgress)
     {
-        string patchPath = localPath + ".hpatch";
-        string outputPath = localPath + ".hnew";
+        var tempOutputs = new List<string>(route.Steps.Count);
+        var tempPatches = new List<string>(route.Steps.Count);
 
         try
         {
-            await DownloadContentFileAsync(patch.PatchMd5, patch.PatchSize, patchPath, token, onProgress)
-                .ConfigureAwait(false);
-
-            if (!await CheckMd5Async(patchPath, patch.PatchMd5, token).ConfigureAwait(false))
-                throw new IOException($"Patch blob MD5 mismatch for {entry.Filename}.");
-
-            ForceDeleteFile(outputPath);
-
-            await _patchApplyLock.WaitAsync(token).ConfigureAwait(false);
-            try
+            // Determine initial source file: verified preload intermediate if available, else local file.
+            string currentInput = localPath;
+            string preloadSource = GetPreloadCachePath(installPath, route.SourceNode.Md5, route.SourceNode.Size);
+            if (File.Exists(preloadSource) &&
+                new FileInfo(preloadSource).Length == route.SourceNode.Size &&
+                await CheckMd5Async(preloadSource, route.SourceNode.Md5, token).ConfigureAwait(false))
             {
-                await Task.Run(() =>
+                currentInput = preloadSource;
+            }
+            else if (!File.Exists(localPath) ||
+                     new FileInfo(localPath).Length != route.SourceNode.Size ||
+                     !await CheckMd5Async(localPath, route.SourceNode.Md5, token).ConfigureAwait(false))
+            {
+                throw new IOException($"Delta source verification failed for {entry.Filename}.");
+            }
+
+            string? previousIntermediate = null;
+
+            for (int stepIdx = 0; stepIdx < route.Steps.Count; stepIdx++)
+            {
+                token.ThrowIfCancellationRequested();
+                PerfectWorldPatchEntry step = route.Steps[stepIdx];
+
+                string patchPath;
+                string cachedPatch = GetPreloadCachePath(installPath, step.PatchMd5, step.PatchSize);
+                if (File.Exists(cachedPatch) &&
+                    new FileInfo(cachedPatch).Length == step.PatchSize &&
+                    await CheckMd5Async(cachedPatch, step.PatchMd5, token).ConfigureAwait(false))
                 {
-                    // SharpHPatchZ v3 API: read the patch header into an HDiffInfo, then apply it. The old
-                    //   var patcher = new HDiffPatch(); patcher.Initialize(...); patcher.Patch(...)
-                    // surface no longer exists. Failures are REPORTED, not thrown: Patch/PatchAsync return a
-                    // PatchResult that implicitly converts to bool (success) or Exception (failure). Treating
-                    // that result as ignored would silently swallow a failed delta and leave a half-written
-                    // output file, so it is checked explicitly and rethrown as an IOException to keep the
-                    // caller's "fall back to a full download" contract.
-                    using HDiffInfo info = HPatch.CreateInstance(patchPath);
-                    PatchResult result = HPatch.Patch(info,
-                                                      patchPath,
-                                                      localPath,
-                                                      outputPath,
-                                                      PatchOptions.Default,
-                                                      progressCallback: null,
-                                                      token);
+                    patchPath = cachedPatch;
+                }
+                else
+                {
+                    patchPath = $"{localPath}.hpatch.{stepIdx}";
+                    tempPatches.Add(patchPath);
 
-                    if (result.Exception is { } patchFailure)
+                    await DownloadContentFileAsync(step.PatchMd5, step.PatchSize, patchPath, token, onProgress)
+                        .ConfigureAwait(false);
+
+                    if (!await CheckMd5Async(patchPath, step.PatchMd5, token).ConfigureAwait(false))
+                        throw new IOException($"Patch blob MD5 mismatch for {entry.Filename} (step {stepIdx + 1}).");
+                }
+
+                string outputPath = $"{localPath}.hnew.{stepIdx}";
+                tempOutputs.Add(outputPath);
+                ForceDeleteFile(outputPath);
+
+                string inputForStep = currentInput;
+                await _patchApplyLock.WaitAsync(token).ConfigureAwait(false);
+                try
+                {
+                    await Task.Run(() =>
                     {
-                        throw new IOException($"HDiff patch failed for {entry.Filename}: {patchFailure.Message}",
-                                              patchFailure);
-                    }
-                }, token).ConfigureAwait(false);
-            }
-            finally
-            {
-                _patchApplyLock.Release();
+                        using HDiffInfo info = HPatch.CreateInstance(patchPath);
+                        PatchResult result = HPatch.Patch(info,
+                                                          patchPath,
+                                                          inputForStep,
+                                                          outputPath,
+                                                          PatchOptions.Default,
+                                                          progressCallback: null,
+                                                          token);
+
+                        if (result.Exception is { } patchFailure)
+                        {
+                            throw new IOException(
+                                $"HDiff patch failed for {entry.Filename} (step {stepIdx + 1}/{route.Steps.Count}): {patchFailure.Message}",
+                                patchFailure);
+                        }
+                    }, token).ConfigureAwait(false);
+                }
+                finally
+                {
+                    _patchApplyLock.Release();
+                }
+
+                if (!File.Exists(outputPath) || new FileInfo(outputPath).Length != step.NewSize)
+                    throw new IOException($"Patched size mismatch for {entry.Filename} (step {stepIdx + 1}).");
+                if (!await CheckMd5Async(outputPath, step.NewMd5, token).ConfigureAwait(false))
+                    throw new IOException($"Patched MD5 mismatch for {entry.Filename} (step {stepIdx + 1}).");
+
+                // Immediately discard previous intermediate & non-cached patch blob to bound peak disk usage.
+                if (previousIntermediate != null)
+                    ForceDeleteFile(previousIntermediate);
+                if (tempPatches.Contains(patchPath))
+                    DeleteTempFileWithIdentity(patchPath);
+
+                previousIntermediate = outputPath;
+                currentInput = outputPath;
             }
 
-            if (!File.Exists(outputPath) || new FileInfo(outputPath).Length != entry.FileSize)
-                throw new IOException($"Patched size mismatch for {entry.Filename}.");
-            if (!await CheckMd5Async(outputPath, entry.Md5, token).ConfigureAwait(false))
-                throw new IOException($"Patched MD5 mismatch for {entry.Filename}.");
+            if (new FileInfo(currentInput).Length != entry.FileSize ||
+                !await CheckMd5Async(currentInput, entry.Md5, token).ConfigureAwait(false))
+            {
+                throw new IOException($"Final patched output verification failed for {entry.Filename}.");
+            }
 
             ForceDeleteFile(localPath);
-            File.Move(outputPath, localPath);
+            File.Move(currentInput, localPath);
         }
         finally
         {
-            ForceDeleteFile(patchPath);
-            ForceDeleteFile(outputPath);
+            foreach (string p in tempPatches) DeleteTempFileWithIdentity(p);
+            foreach (string o in tempOutputs) ForceDeleteFile(o);
         }
     }
 
     /// <summary>
-    ///     Fully downloads a content-addressed target file into place and verifies its MD5.
+    ///     Places the full target file into <paramref name="localPath"/>, reusing a verified preload cache copy when
+    ///     present and otherwise downloading from CDN with full MD5 verification.
     /// </summary>
-    private async Task DownloadFullAsync(PerfectWorldResEntry entry, string localPath, CancellationToken token,
-        Action<long> onProgress)
+    private async Task DownloadFullAsync(string installPath, PerfectWorldResEntry entry, string localPath,
+        CancellationToken token, Action<long> onProgress)
     {
-        string tempPath = localPath + ".tmp";
-
-        await DownloadContentFileAsync(entry.Md5, entry.FileSize, tempPath, token, onProgress).ConfigureAwait(false);
-
-        if (!await CheckMd5Async(tempPath, entry.Md5, token).ConfigureAwait(false))
+        string cachedFull = GetPreloadCachePath(installPath, entry.Md5, entry.FileSize);
+        if (File.Exists(cachedFull) &&
+            new FileInfo(cachedFull).Length == entry.FileSize &&
+            await CheckMd5Async(cachedFull, entry.Md5, token).ConfigureAwait(false))
         {
-            ForceDeleteFile(tempPath);
-            throw new IOException($"MD5 mismatch for {entry.Filename}.");
+            ForceDeleteFile(localPath);
+            File.Move(cachedFull, localPath);
+            return;
         }
 
-        ForceDeleteFile(localPath);
-        File.Move(tempPath, localPath);
+        string tempPath = localPath + ".tmp";
+        try
+        {
+            await DownloadContentFileAsync(entry.Md5, entry.FileSize, tempPath, token, onProgress)
+                .ConfigureAwait(false);
+
+            if (!await CheckMd5Async(tempPath, entry.Md5, token).ConfigureAwait(false))
+            {
+                DeleteTempFileWithIdentity(tempPath);
+                throw new IOException($"MD5 mismatch for {entry.Filename}.");
+            }
+
+            ForceDeleteFile(localPath);
+            File.Move(tempPath, localPath);
+            ForceDeleteFile(tempPath + TempIdentitySuffix);
+        }
+        catch
+        {
+            if (!File.Exists(tempPath)) ForceDeleteFile(tempPath + TempIdentitySuffix);
+            throw;
+        }
     }
 
     private static bool LooksLikeZip(byte[] data) =>

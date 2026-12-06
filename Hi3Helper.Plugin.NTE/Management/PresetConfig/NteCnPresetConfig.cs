@@ -41,16 +41,17 @@ public partial class NteCnPresetConfig : PluginPresetConfigBase
     //      one intermediary process and lets the plugin control the flags directly. Working dir = install root.
     private const string LauncherAppName = @"NTELauncher\NTEGame.exe";
 
+    internal static PerfectWorldGameConfig Config => NteGameConfig;
+
     private static readonly PerfectWorldGameConfig NteGameConfig = new()
     {
         AppId                            = "1289",
-        GameResBranch                    = "publish_PC",
+        GameResBranch                    = "PC_150",
         Platform                         = "Windows",
         GameResCdnUrls                   = ["https://yhcdn1.wmupd.com/clientRes", "https://yhcdn2.wmupd.com/clientRes"],
         // The vendor rewrites this file inside the launcher tree whenever it moves the game-resource branch, so it is
-        // the local, authoritative "which branch is live" hint (config.xml's <ResConfig> blob is the remote fallback).
-        // 1.4 moved publish_PC → PC_140 while the old branch was left frozen on 1.3.16 — reading only the preset seed
-        // would therefore keep reporting "up to date" forever.
+        // the local, authoritative "which branch is live" hint (config.xml's <ResConfig> blob and the remote launcher
+        // manifest's PatcherConfig.json.zip serve as fallbacks when a fresh branch omits <ResConfig>).
         LauncherPatcherConfigRelativePath = @"NTELauncher\ResFilesM\1289\PatcherConfig\PatcherConfig.json",
         LauncherBranch                   = "publish_ob",
         LauncherCdnUrls                  = ["https://yhcdn1.wmupd.com/hd", "https://yhcdn2.wmupd.com/hd"],
@@ -89,16 +90,30 @@ public partial class NteCnPresetConfig : PluginPresetConfigBase
         LaunchArgumentsAutoClick            = "/launcher /directly",
         LauncherAutoClickSilentSettings     = [("autoLogin", "1"), ("autoRun", "0"), ("quitWithGame", "1"), ("showAfterGameQuit", "0")],
         // On-demand voice: the auto-click launch path runs NTEGame's normal in-process resource/voice reconciliation
-        // (unlike /autoplay, which skips it), so the plugin ships ONLY the base game and DEFERS every per-language
-        // voice pack (pakchunk101/102/103/104 = CN/JP/EN/KR) under Content/TagPatchPaks/ for on-demand download
-        // in-game. No voice is installed up-front (DeferredContentKeepMarkers is empty): NTEGame's initialization
-        // selects and downloads the voice matching the current system language, which is the most appropriate default
-        // and avoids forcing Chinese on non-Chinese systems. WritePatcherState forges the native pw_sdk PatcherSDK
-        // state after install/update so the launcher's resource check sees the base build as installed (with no voice
-        // yet, i.e. an empty <BaseVerson>) instead of version 0.0, so it fetches the selected voice instead of looping.
+        // (unlike /autoplay, which skips it), so the plugin ships ONLY the base game on fresh install and DEFERS every
+        // per-language voice pack (pakchunk101/102/103/104 = CN/JP/EN/KR) under Content/TagPatchPaks/. On subsequent
+        // updates, any voice already installed on disk (recorded in PatcherSDK state or present in TagPatchPaks/) is
+        // automatically preserved and delta-updated in lockstep with the base build.
         DeferredContentPathMarkers          = ["/TagPatchPaks/"],
         DeferredContentKeepMarkers          = [],
         WritePatcherState                   = true,
+        LogoOverlayResPackRelativePath      = @"NTELauncher\ResData\1289.dat",
+        LogoOverlayRccPath                  = "res/res/1289/main/slogan.png",
+        RemoteResPackManifestSuffix         = "/ResData/1289.dat",
+        RegistryInstallLocations            =
+        [
+            (@"SOFTWARE\PerfectWorld\NTE", "InstallPath"),
+            (@"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NevernessToEverness", "InstallLocation")
+        ],
+        AvailableVoicePacks                 =
+        [
+            ("pakchunk101", "中文语音 (CN)"),
+            ("pakchunk102", "日语语音 (JP)"),
+            ("pakchunk103", "英语语音 (EN)"),
+            ("pakchunk104", "韩语语音 (KR)")
+        ],
+        SupportsGraphicsApiSetting          = true,
+        SettingsProfileKey                  = "NTE"
     };
 
     private static readonly PerfectWorldNewsConfig NteNewsConfig = new()
@@ -156,7 +171,7 @@ public partial class NteCnPresetConfig : PluginPresetConfigBase
 
     public override ILauncherApiMedia? LauncherApiMedia
     {
-        get => field ??= new PerfectWorldLauncherApiMedia(NteGameConfig);
+        get => field ??= new PerfectWorldLauncherApiMedia(NteGameConfig, gameManager: GameManager);
         set;
     }
 
