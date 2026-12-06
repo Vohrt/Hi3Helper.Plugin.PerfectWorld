@@ -28,7 +28,7 @@ Each NTE region is registered as a standard Collapse region preset with its own 
 
 ## Features
 
-* **Official-launcher login & silent start** — Uses the vendor's official launcher for authentication and anti-cheat (no custom login protocol reverse-engineering), paired with silent INI patching and optional Qt auto-click (`PwAutoClick.dll`) so the game launches hands-free and exits cleanly with the launcher.
+* **Seamless Ghost Launcher & official authentication** — Keeps authentication and anti-cheat 100% official (zero login-protocol reverse-engineering or ban risk), while pre-main `PwAutoClick.dll` injection (`CREATE_SUSPENDED` + `DWMWA_CLOAK` + `/mute /disableVideo`) runs the official Qt launcher completely invisibly in the background with zero window/taskbar/tray flash or focus steal. In-game `QGameCoverWnd` login/QR overlays remain unaffected, and an auto-reveal safety net instantly surfaces the launcher if a conflict, update, or error dialog needs attention.
 * **Fast, MD5-verified downloads & multi-hop HDiffPatch updates** — Supports full installs, existing-install auto-detection, resumable `.tmp.identity` downloads, strict HTTP 206 checks, 512 MiB disk-space pre-flight, running-process locks, and shortest-cost multi-hop `HDIFF13` delta updates via upstream `SharpHPatchZ` v3 (no 2 GiB file limit).
 * **Pre-download support** — Detects official `PreReleaseStatus / Branch / Version` windows, caches content-addressed deltas and resources, and reuses them transparently on release day.
 * **On-demand voice management (NTE)** — Fresh installs ship only the base build; installed voices on disk are preserved and delta-updated automatically, with per-language pre-install toggles (`CN / JP / EN / KR`) in Game Settings.
@@ -60,7 +60,7 @@ Open **Game Settings → Perfect World Plugin Settings** in Collapse to customiz
 
 | Launch Mode | Behavior |
 | ----------- | -------- |
-| **Auto-Click (Recommended)** | Injects the bundled native `PwAutoClick.dll` into the official Qt launcher and triggers the real Play button once ready, preserving NTE's in-process voice/resource reconciliation. Requires running Collapse as **Administrator**; automatically falls back to `/autoplay` when not elevated, or leaves the launcher visible for a manual click if injection fails. |
+| **Auto-Click (Recommended)** | Pre-main injects the bundled native `PwAutoClick.dll` into the official Qt launcher (`CREATE_SUSPENDED` + `QueueUserAPC`) and triggers the real Play button once ready, preserving NTE's in-process voice/resource reconciliation. When **Seamless Launch (Hide Official Launcher)** is enabled (default), the launcher runs completely cloaked (`DWMWA_CLOAK` + `/mute /disableVideo`) with no taskbar/tray flash and auto-reveals on conflict/update/error dialogs or timeout. Requires running Collapse as **Administrator**; falls back to `/autoplay` when not elevated. |
 | **Fast `/autoplay`** | Launches `NTEGame.exe` / `P5XGame.exe` with `/launcher /directly /autoplay`. Does not require injection, but skips NTE's in-process voice updater. |
 | **Open Official Launcher** | Opens the official launcher normally for manual login/start. |
 

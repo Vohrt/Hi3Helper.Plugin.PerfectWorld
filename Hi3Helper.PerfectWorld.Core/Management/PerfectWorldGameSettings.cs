@@ -28,6 +28,7 @@ public sealed class PerfectWorldGameSettingsStore
     public const string KeyLogoPrefix             = "media.logo.";
 
     public const string KeyLaunchMode             = "launch.mode";
+    public const string KeyHideOfficialLauncher   = "launch.hide_official_launcher";
     public const string KeyGraphicsApi            = "launch.graphics_api";
     public const string KeyVoicePrefix            = "voice.";
 
@@ -87,7 +88,7 @@ public sealed class PerfectWorldGameSettingsStore
             var sections = new List<GameSettingsSection>(5);
 
             // Section 1: Launch behaviour & graphics API (primary controls first).
-            var launchEntries = new List<GameSettingEntry>(2)
+            var launchEntries = new List<GameSettingEntry>(3)
             {
                 GameSettingEntry.Choice(
                     KeyLaunchMode,
@@ -98,7 +99,12 @@ public sealed class PerfectWorldGameSettingsStore
                         new GameSettingChoice(LaunchModeAutoplay, L("Settings.LaunchModeAutoplay")),
                         new GameSettingChoice(LaunchModeManual, L("Settings.LaunchModeManual"))
                     ],
-                    L("Settings.LaunchModeDesc"))
+                    L("Settings.LaunchModeDesc")),
+                GameSettingEntry.Toggle(
+                    KeyHideOfficialLauncher,
+                    L("Settings.HideLauncherTitle"),
+                    view.HideOfficialLauncher,
+                    L("Settings.HideLauncherDesc"))
             };
 
             if (_config.SupportsGraphicsApiSetting)
@@ -266,6 +272,12 @@ public sealed class PerfectWorldGameSettingsStore
             if (key.Equals(KeyLaunchMode, StringComparison.OrdinalIgnoreCase))
             {
                 _staged.LaunchMode = NormalizeLaunchMode(value);
+                return;
+            }
+
+            if (key.Equals(KeyHideOfficialLauncher, StringComparison.OrdinalIgnoreCase))
+            {
+                if (TryParseBool(value, out bool flag)) _staged.HideOfficialLauncher = flag;
                 return;
             }
 
@@ -481,6 +493,7 @@ public sealed record PerfectWorldSettingsSnapshot(
     PerfectWorldOverlayLayerSnapshot Slogan,
     PerfectWorldOverlayLayerSnapshot Logo,
     string LaunchMode,
+    bool HideOfficialLauncher,
     string GraphicsApi,
     IReadOnlyList<string> KeepVoiceTags);
 
@@ -528,6 +541,7 @@ internal sealed class PerfectWorldSettingsModel
     public PerfectWorldOverlayLayerModel Slogan { get; set; } = CreateDefaultSlogan();
     public PerfectWorldOverlayLayerModel Logo { get; set; } = CreateDefaultLogo();
     public string LaunchMode { get; set; } = PerfectWorldGameSettingsStore.LaunchModeAutoClick;
+    public bool HideOfficialLauncher { get; set; } = true;
     public string GraphicsApi { get; set; } = PerfectWorldGameSettingsStore.GraphicsApiDefault;
     public List<string> KeepVoiceTags { get; set; } = [];
 
@@ -577,6 +591,7 @@ internal sealed class PerfectWorldSettingsModel
         Slogan                 = Slogan.Clone(),
         Logo                   = Logo.Clone(),
         LaunchMode             = LaunchMode,
+        HideOfficialLauncher   = HideOfficialLauncher,
         GraphicsApi            = GraphicsApi,
         KeepVoiceTags          = [.. KeepVoiceTags]
     };
@@ -589,6 +604,7 @@ internal sealed class PerfectWorldSettingsModel
         Slogan.ToSnapshot(),
         Logo.ToSnapshot(),
         LaunchMode,
+        HideOfficialLauncher,
         GraphicsApi,
         KeepVoiceTags.ToArray());
 }

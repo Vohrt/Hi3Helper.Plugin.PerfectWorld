@@ -1,47 +1,48 @@
-// PwAutoClick.dll — Perfect World pw_sdk launcher "开始游戏" auto-clicker (NTE / P5X).
+// PwAutoClick.dll — Perfect World pw_sdk Ghost Launcher & "开始游戏" auto-clicker (NTE / P5X).
 //
 // WHAT THIS IS
 //   A tiny x64 helper DLL that the plugin injects into the vendor launcher process (NTEGame.exe /
-//   P5XGame.exe — both Qt 5.15.17 apps). Its only job is to press the launcher's own "开始游戏"
-//   (Start Game) button *programmatically*, at the exact moment the launcher is ready, so the plugin
-//   no longer has to rely on the vendor's flawed "/autoplay" flag.
+//   NTEGlobalGame.exe / NTETWGame.exe / P5XGame.exe — all Qt 5.15.17 apps) BEFORE WinMain executes
+//   (via CREATE_SUSPENDED + QueueUserAPC(LoadLibraryW), with CreateRemoteThread fallback).
 //
-//   WHY NOT /autoplay: "/autoplay" makes the launcher SKIP its in-process resource check
-//   (GameClientAgent::beginCheckGameResVersion). For 异环/NTE that skip corrupts the per-language voice
-//   state (the game then believes every voice pack is installed and never downloads the real ones,
-//   and loops on "更新失败" after returning to the login screen). Pressing the real button instead runs
-//   the normal ready-check first, exactly like a human click, so on-demand voice works.
+//   It performs two jobs cleanly inside the launcher UI process (never touching the game process):
+//     1. AUTO-CLICK: Captures the QML context object "BackgroudStageScheduler" (GameClientAgent) via
+//        IAT hook on Qt5Qml!QQmlContext::setContextProperty and invokes "gameActionBtnClicked" via
+//        Qt5Core!QMetaObject::invokeMethod(..., Qt::QueuedConnection) once the launcher reaches
+//        "all ready, wait for start game". Unlike "/autoplay", this preserves the vendor's normal
+//        resource & on-demand voice reconciliation.
+//     2. GHOST / CLOAKED LAUNCHER (when PWAC_CLOAK=1):
+//        - Installs IAT hooks on the main exe at DllMain (before WinMain) and registers an ntdll
+//          LdrRegisterDllNotification callback to hook plugins\platforms\qwindows.dll the instant
+//          Qt loads it — BEFORE a single HWND or tray icon is created.
+//        - Cloaks top-level launcher UI windows via DwmSetWindowAttribute(DWMWA_CLOAK = 1) +
+//          WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE (stripping WS_EX_APPWINDOW and deferring WS_VISIBLE
+//          until after DWMWA_CLOAK is applied), rewrites activating ShowWindow/SetWindowPos calls,
+//          suppresses focus stealing and tray icon flicker (Shell_NotifyIconW).
+//        - Leaves Qt Quick's IsWindowVisible() / render loop / QMetaObject::invokeMethod 100%
+//          intact, while empirically being 100% invisible and mouse click-through (WindowFromPoint).
+//        - Automatically EXEMPTS in-game QGameCoverWnd overlays (login/QR/2FA/payment) attached to
+//          an external-PID game window (SetParent / GWLP_HWNDPARENT / GW_OWNER) or shown for the
+//          first time after PWAC_GAME_STARTED_EVENT is signalled.
+//        - Supports instant uncloaking + foreground activation on PWAC_REVEAL_EVENT (conflict
+//          dialogs such as MSI Afterburner/RTSS, unexpected update/download prompts, MessageBoxW,
+//          or watchdog timeout) so the user is never stuck behind a hidden dialog.
 //
-// HOW IT WORKS (all vendor symbols verified against the shipped Qt5Core.dll / Qt5Qml.dll exports)
-//   1. The launcher exposes a C++ QObject named "BackgroudStageScheduler" (class GameClientAgent) to
-//      its QML UI via QQmlContext::setContextProperty(const QString&, QObject*). The play button's QML
-//      is literally `onClicked: BackgroudStageScheduler.gameActionBtnClicked()`.
-//   2. We IAT-hook that setContextProperty import in every loaded module and capture the QObject* the
-//      first time it is registered under the configured name.
-//   3. We wait on a named Event that the plugin signals once its log tail sees the launcher reach
-//      "all ready, wait for start game" (GameClientAgent::onGameElementUpdateFinished).
-//   4. Just before the click we bring the launcher's OWN main window to the foreground. The launcher
-//      gates the first-show of its start-game "cover" window — which hosts NTE's MSI Afterburner/RTSS
-//      conflict dialog — on the host window having focus (log: "hostHasFocus:0"). Without focus that show
-//      stalls on a fixed ~118s vendor timeout, so a conflict dialog would only appear after ~2 minutes
-//      (and normally hidden helper windows briefly surface in the taskbar meanwhile). Activating first
-//      makes it appear at once; it is harmless on the normal path (the launcher self-minimises to the
-//      tray right after the click anyway, exactly like a manual click).
-//   5. On the ready signal we call QMetaObject::invokeMethod(obj, "gameActionBtnClicked",
-//      Qt::QueuedConnection) — a thread-safe queued call that runs on the launcher's GUI thread, i.e.
-//      identical to a real click. That drives GameClientAgent::launchGame -> GameLifecycleMgr::startGame
-//      -> the real game exe. We never touch the game process itself.
+// CONFIG (inherited environment variables set by LauncherAutoClickSession):
+//   PWAC_OBJ                (UTF-16)  QML context-property name     default "BackgroudStageScheduler"
+//   PWAC_METHOD             (ASCII)   invokable method to call       default "gameActionBtnClicked"
+//   PWAC_EVENT              (UTF-16)  named ready Event              default "Local\\PwAutoClick_<pid>"
+//   PWAC_LOADED_EVENT       (UTF-16)  optional Event signalled once pre-main hooks are installed
+//   PWAC_GAME_STARTED_EVENT (UTF-16)  optional Event signalled once real game client exe appears
+//   PWAC_REVEAL_EVENT       (UTF-16)  optional Event signalled to uncloak and reveal the launcher
+//   PWAC_CLOAK              (UTF-16)  "1" enables Ghost/Cloak mode; "0"/unset keeps classic visible mode
+//   PWAC_LOG                (UTF-16)  optional diagnostic log path   default "%TEMP%\\PwAutoClick.log"
 //
-// CONFIG (passed by the plugin through inherited environment variables; sensible defaults otherwise):
-//   PWAC_OBJ    (UTF-16)  QML context-property name          default "BackgroudStageScheduler"
-//   PWAC_METHOD (ASCII)   invokable method to call            default "gameActionBtnClicked"
-//   PWAC_EVENT  (UTF-16)  named Event to wait on              default "Local\\PwAutoClick_<pid>"
-//   PWAC_LOG    (UTF-16)  optional diagnostic log path        default "%TEMP%\\PwAutoClick.log"
-//
-// This DLL links the static CRT (/MT) so it has no runtime-DLL dependency, and it does no work in
-// DllMain beyond spawning its worker thread.
+// Links static CRT (/MT) + kernel32, user32, advapi32, dwmapi, shell32 (all mapped before DllMain).
 
 #include <windows.h>
+#include <dwmapi.h>
+#include <shellapi.h>
 #include <tlhelp32.h>
 #include <atomic>
 #include <cstdio>
@@ -49,41 +50,151 @@
 #include <cwchar>
 #include <cstring>
 
+#ifndef DWMWA_CLOAK
+#define DWMWA_CLOAK 13
+#endif
+
+// ---------------------------------------------------------------------------------------------------
+// Minimal ntdll LdrRegisterDllNotification declarations (avoids winternl.h conflicts).
+// ---------------------------------------------------------------------------------------------------
+struct PW_UNICODE_STRING
+{
+    USHORT Length;
+    USHORT MaximumLength;
+    PWSTR  Buffer;
+};
+
+struct PW_LDR_DLL_LOADED_NOTIFICATION_DATA
+{
+    ULONG Flags;
+    const PW_UNICODE_STRING* FullDllName;
+    const PW_UNICODE_STRING* BaseDllName;
+    PVOID DllBase;
+    ULONG SizeOfImage;
+};
+
+union PW_LDR_DLL_NOTIFICATION_DATA
+{
+    PW_LDR_DLL_LOADED_NOTIFICATION_DATA Loaded;
+    PW_LDR_DLL_LOADED_NOTIFICATION_DATA Unloaded;
+};
+
+typedef VOID (CALLBACK* PW_LDR_DLL_NOTIFICATION_FUNCTION)(
+    ULONG NotificationReason,
+    const PW_LDR_DLL_NOTIFICATION_DATA* NotificationData,
+    PVOID Context);
+
+typedef LONG (NTAPI* LdrRegisterDllNotificationFn)(
+    ULONG Flags,
+    PW_LDR_DLL_NOTIFICATION_FUNCTION NotificationFunction,
+    PVOID Context,
+    PVOID* Cookie);
+
+static constexpr ULONG kLdrDllNotificationReasonLoaded = 1;
+
 // ---------------------------------------------------------------------------------------------------
 // Verified Qt 5.15.17 export symbol names (from dumpbin /exports on the shipped DLLs).
 // ---------------------------------------------------------------------------------------------------
 static const char* kSym_setContextProperty =
-    "?setContextProperty@QQmlContext@@QEAAXAEBVQString@@PEAVQObject@@@Z"; // QQmlContext::setContextProperty(const QString&, QObject*)
+    "?setContextProperty@QQmlContext@@QEAAXAEBVQString@@PEAVQObject@@@Z";
 static const char* kSym_utf16 =
-    "?utf16@QString@@QEBAPEBGXZ";                                          // const ushort* QString::utf16() const
+    "?utf16@QString@@QEBAPEBGXZ";
 static const char* kSym_invokeMethod =
     "?invokeMethod@QMetaObject@@SA_NPEAVQObject@@PEBDW4ConnectionType@Qt@@VQGenericArgument@@333333333@Z";
-    // bool QMetaObject::invokeMethod(QObject*, const char* member, Qt::ConnectionType, QGenericArgument x10)
 
 // ---------------------------------------------------------------------------------------------------
-// Resolved function pointers. On x64 there is a single calling convention, so plain typedefs are fine.
+// Function pointer typedefs.
 // ---------------------------------------------------------------------------------------------------
 typedef const wchar_t* (*Utf16Fn)(const void* qstringThis);
 typedef void          (*SetCtxPropFn)(void* qmlContextThis, const void* qstringRef, void* qobject);
-// QGenericArgument is a 16-byte trivially-copyable {const void* data; const char* name;}; a by-value
-// 16-byte aggregate is passed by pointer under the Windows x64 ABI, so each val slot is a void*.
 typedef bool          (*InvokeMethodFn)(void* obj, const char* member, int connType,
                                         void* v0, void* v1, void* v2, void* v3, void* v4,
                                         void* v5, void* v6, void* v7, void* v8, void* v9);
 
-static Utf16Fn        g_utf16       = nullptr;
-static InvokeMethodFn g_invoke      = nullptr;
-static SetCtxPropFn   g_origSetCtx  = nullptr;
-static std::atomic<void*> g_targetObj{ nullptr };
-
-static wchar_t g_objName[128]  = L"BackgroudStageScheduler";
-static char    g_method[128]   = "gameActionBtnClicked";
-static wchar_t g_eventName[256] = L"";
-static wchar_t g_logPath[MAX_PATH] = L"";
+typedef HWND     (WINAPI* CreateWindowExWFn)(DWORD, LPCWSTR, LPCWSTR, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, LPVOID);
+typedef BOOL     (WINAPI* ShowWindowFn)(HWND, int);
+typedef BOOL     (WINAPI* SetWindowPosFn)(HWND, HWND, int, int, int, int, UINT);
+typedef BOOL     (WINAPI* SetWindowPlacementFn)(HWND, const WINDOWPLACEMENT*);
+typedef LONG_PTR (WINAPI* SetWindowLongPtrWFn)(HWND, int, LONG_PTR);
+typedef LONG     (WINAPI* SetWindowLongWFn)(HWND, int, LONG);
+typedef BOOL     (WINAPI* SetForegroundWindowFn)(HWND);
+typedef VOID     (WINAPI* SwitchToThisWindowFn)(HWND, BOOL);
+typedef BOOL     (WINAPI* FlashWindowFn)(HWND, BOOL);
+typedef BOOL     (WINAPI* FlashWindowExFn)(PFLASHWINFO);
+typedef HWND     (WINAPI* SetParentFn)(HWND, HWND);
+typedef int      (WINAPI* MessageBoxWFn)(HWND, LPCWSTR, LPCWSTR, UINT);
+typedef BOOL     (WINAPI* ShellNotifyIconWFn)(DWORD, PNOTIFYICONDATAW);
 
 // ---------------------------------------------------------------------------------------------------
-// Minimal diagnostic logging (no CRT file streams; plain Win32 so it is dependency-free and safe from
-// any thread). Appends UTF-8 lines.
+// Global state.
+// ---------------------------------------------------------------------------------------------------
+static HMODULE g_selfModule     = nullptr;
+static PVOID   g_dllNotifyCookie = nullptr;
+static SRWLOCK g_hookLock       = SRWLOCK_INIT;
+static SRWLOCK g_wndLock        = SRWLOCK_INIT;
+
+static Utf16Fn        g_utf16      = nullptr;
+static InvokeMethodFn g_invoke     = nullptr;
+static SetCtxPropFn   g_origSetCtx = nullptr;
+static std::atomic<void*> g_targetObj{ nullptr };
+
+static CreateWindowExWFn    g_origCreateWindowExW    = nullptr;
+static ShowWindowFn         g_origShowWindow         = nullptr;
+static SetWindowPosFn       g_origSetWindowPos       = nullptr;
+static SetWindowPlacementFn g_origSetWindowPlacement = nullptr;
+static SetWindowLongPtrWFn  g_origSetWindowLongPtrW  = nullptr;
+static SetWindowLongWFn     g_origSetWindowLongW     = nullptr;
+static SetForegroundWindowFn g_origSetForegroundWindow = nullptr;
+static SwitchToThisWindowFn g_origSwitchToThisWindow = nullptr;
+static FlashWindowFn        g_origFlashWindow        = nullptr;
+static FlashWindowExFn      g_origFlashWindowEx      = nullptr;
+static SetParentFn          g_origSetParent          = nullptr;
+static MessageBoxWFn        g_origMessageBoxW        = nullptr;
+static ShellNotifyIconWFn   g_origShellNotifyIconW   = nullptr;
+
+static wchar_t g_objName[128]           = L"BackgroudStageScheduler";
+static char    g_method[128]            = "gameActionBtnClicked";
+static wchar_t g_eventName[256]         = L"";
+static wchar_t g_loadedEventName[256]   = L"";
+static wchar_t g_gameEventName[256]     = L"";
+static wchar_t g_revealEventName[256]   = L"";
+static wchar_t g_logPath[MAX_PATH]      = L"";
+
+static std::atomic<bool> g_cloakMode{ false };
+static std::atomic<bool> g_gameStarted{ false };
+static std::atomic<bool> g_revealed{ false };
+
+static thread_local bool t_inHook = false;
+
+struct ScopedHookGuard
+{
+    bool prev;
+    ScopedHookGuard() : prev(t_inHook) { t_inHook = true; }
+    ~ScopedHookGuard() { t_inHook = prev; }
+};
+
+struct TrackedWnd
+{
+    HWND     hwnd;
+    LONG_PTR origExStyle;
+    bool     hasOrigExStyle;
+    bool     shownBeforeGame;
+    bool     exemptOverlay;
+};
+
+struct SavedTrayIcon
+{
+    bool            valid;
+    NOTIFYICONDATAW nid;
+};
+
+static constexpr int kMaxTrackedWnds = 64;
+static constexpr int kMaxTrayIcons   = 4;
+static TrackedWnd    g_tracked[kMaxTrackedWnds] = {};
+static SavedTrayIcon g_trayIcons[kMaxTrayIcons] = {};
+
+// ---------------------------------------------------------------------------------------------------
+// Minimal diagnostic logging (plain Win32, safe from any thread).
 // ---------------------------------------------------------------------------------------------------
 static void Log(const char* fmt, ...)
 {
@@ -117,15 +228,317 @@ static bool WStrEqualI(const wchar_t* a, const wchar_t* b)
     return CompareStringOrdinal(a, -1, b, -1, TRUE) == CSTR_EQUAL;
 }
 
+static bool IsSystemCoreDllName(const wchar_t* baseName, size_t charLen)
+{
+    if (!baseName || charLen == 0) return false;
+    static const wchar_t* kSkip[] = {
+        L"ntdll.dll", L"kernel32.dll", L"kernelbase.dll", L"user32.dll",
+        L"gdi32.dll", L"gdi32full.dll", L"win32u.dll", L"dwmapi.dll",
+        L"shell32.dll", L"advapi32.dll", L"ucrtbase.dll", L"msvcrt.dll",
+        L"combase.dll", L"rpcrt4.dll", L"sechost.dll", L"imm32.dll",
+        L"uxtheme.dll", L"msctf.dll", L"ole32.dll", L"oleaut32.dll",
+        L"shlwapi.dll", L"shcore.dll", L"cfgmgr32.dll", L"bcrypt.dll",
+        L"crypt32.dll", L"ws2_32.dll", L"dxgi.dll", L"d3d11.dll"
+    };
+    for (const wchar_t* s : kSkip)
+    {
+        if (wcslen(s) == charLen &&
+            CompareStringOrdinal(baseName, (int)charLen, s, (int)charLen, TRUE) == CSTR_EQUAL)
+            return true;
+    }
+    return false;
+}
+
 // ---------------------------------------------------------------------------------------------------
-// The hook that replaces QQmlContext::setContextProperty in every module's import table. It captures
-// the QObject* the launcher registers under the configured QML name, then forwards to the real Qt
-// implementation so the launcher behaves exactly as before.
+// Tracked-window helpers (caller holds g_wndLock for *Locked functions).
 // ---------------------------------------------------------------------------------------------------
+static TrackedWnd* FindTrackedLocked(HWND hwnd)
+{
+    for (int i = 0; i < kMaxTrackedWnds; ++i)
+    {
+        if (g_tracked[i].hwnd == hwnd) return &g_tracked[i];
+    }
+    return nullptr;
+}
+
+static TrackedWnd* FindOrAllocTrackedLocked(HWND hwnd)
+{
+    if (TrackedWnd* existing = FindTrackedLocked(hwnd)) return existing;
+    int deadSlot = -1;
+    for (int i = 0; i < kMaxTrackedWnds; ++i)
+    {
+        if (g_tracked[i].hwnd == nullptr)
+        {
+            g_tracked[i] = TrackedWnd{ hwnd, 0, false, false, false };
+            return &g_tracked[i];
+        }
+        if (deadSlot < 0 && !IsWindow(g_tracked[i].hwnd))
+            deadSlot = i;
+    }
+    if (deadSlot >= 0)
+    {
+        g_tracked[deadSlot] = TrackedWnd{ hwnd, 0, false, false, false };
+        return &g_tracked[deadSlot];
+    }
+    return nullptr;
+}
+
+static bool IsExternalProcessHwnd(HWND hwnd)
+{
+    if (!hwnd || hwnd == HWND_MESSAGE) return false;
+    if (hwnd == GetDesktopWindow()) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    return pid != 0 && pid != GetCurrentProcessId();
+}
+
+static LONG_PTR MakeCloakedExStyle(LONG_PTR origEx)
+{
+    return (origEx & ~static_cast<LONG_PTR>(WS_EX_APPWINDOW)) | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+}
+
+static void UncloakSingleHwnd(HWND hwnd)
+{
+    if (!hwnd || !IsWindow(hwnd)) return;
+
+    bool hasOrig = false;
+    LONG_PTR origEx = 0;
+    AcquireSRWLockShared(&g_wndLock);
+    if (TrackedWnd* e = FindTrackedLocked(hwnd))
+    {
+        hasOrig = e->hasOrigExStyle;
+        origEx  = e->origExStyle;
+    }
+    ReleaseSRWLockShared(&g_wndLock);
+
+    ScopedHookGuard guard;
+    if (hasOrig && g_origSetWindowLongPtrW)
+        g_origSetWindowLongPtrW(hwnd, GWL_EXSTYLE, origEx);
+
+    BOOL cloakVal = FALSE;
+    DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloakVal, sizeof(cloakVal));
+
+    if (g_origSetWindowPos)
+        g_origSetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                           SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+static void MarkExemptOverlayAndUncloak(HWND hwnd, bool alsoMarkGameStarted)
+{
+    if (!hwnd) return;
+    if (alsoMarkGameStarted)
+        g_gameStarted.store(true, std::memory_order_release);
+
+    AcquireSRWLockExclusive(&g_wndLock);
+    if (TrackedWnd* e = FindOrAllocTrackedLocked(hwnd))
+        e->exemptOverlay = true;
+    ReleaseSRWLockExclusive(&g_wndLock);
+
+    UncloakSingleHwnd(hwnd);
+}
+
+// Determines whether a desktop window should currently be cloaked under Ghost mode.
+static bool ShouldCloakWindow(HWND hwnd, bool isBeingShown)
+{
+    if (!g_cloakMode.load(std::memory_order_acquire) || g_revealed.load(std::memory_order_acquire))
+        return false;
+    if (!hwnd || !IsWindow(hwnd))
+        return false;
+
+    // Exclude child windows (check if parent belongs to an external game process).
+    LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    if ((style & WS_CHILD) != 0)
+    {
+        if (IsExternalProcessHwnd(GetParent(hwnd)))
+            MarkExemptOverlayAndUncloak(hwnd, true);
+        return false;
+    }
+
+    // Exclude HWND_MESSAGE internal message-only windows (Qt event pump, clipboard, COM).
+    if (GetAncestor(hwnd, GA_PARENT) != GetDesktopWindow())
+        return false;
+
+    // Exclude windows owned by an external process (e.g., QGameCoverWnd owned by hGameWnd).
+    HWND owner = GetWindow(hwnd, GW_OWNER);
+    if (owner && IsExternalProcessHwnd(owner))
+    {
+        MarkExemptOverlayAndUncloak(hwnd, true);
+        return false;
+    }
+
+    bool gameStarted = g_gameStarted.load(std::memory_order_acquire);
+    bool shouldUncloakExempt = false;
+    bool result = false;
+
+    AcquireSRWLockExclusive(&g_wndLock);
+    TrackedWnd* e = FindOrAllocTrackedLocked(hwnd);
+    if (e)
+    {
+        if (e->exemptOverlay)
+        {
+            result = false;
+        }
+        else if (!gameStarted)
+        {
+            if (isBeingShown)
+                e->shownBeforeGame = true;
+            result = true;
+        }
+        else
+        {
+            // After game starts: keep launcher's MainWindow (and popups owned by it) cloaked,
+            // while exempting any window shown for the first time now (QGameCoverWnd popup overlay).
+            bool ownerShownBeforeGame = false;
+            if (owner)
+            {
+                if (TrackedWnd* oe = FindTrackedLocked(owner))
+                    ownerShownBeforeGame = oe->shownBeforeGame;
+            }
+            if (e->shownBeforeGame || ownerShownBeforeGame)
+            {
+                result = true;
+            }
+            else if (isBeingShown)
+            {
+                e->exemptOverlay = true;
+                shouldUncloakExempt = true;
+                result = false;
+            }
+            else
+            {
+                result = false;
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&g_wndLock);
+
+    if (shouldUncloakExempt)
+        UncloakSingleHwnd(hwnd);
+
+    return result;
+}
+
+static void CloakHwnd(HWND hwnd, bool markShownBeforeGame)
+{
+    if (!hwnd || !IsWindow(hwnd)) return;
+
+    LONG_PTR curEx = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    LONG_PTR desiredEx = 0;
+
+    AcquireSRWLockExclusive(&g_wndLock);
+    if (TrackedWnd* e = FindOrAllocTrackedLocked(hwnd))
+    {
+        if (markShownBeforeGame && !g_gameStarted.load(std::memory_order_acquire))
+            e->shownBeforeGame = true;
+        if (!e->hasOrigExStyle)
+        {
+            e->origExStyle = curEx;
+            e->hasOrigExStyle = true;
+        }
+        desiredEx = MakeCloakedExStyle(e->origExStyle);
+    }
+    else
+    {
+        desiredEx = MakeCloakedExStyle(curEx);
+    }
+    ReleaseSRWLockExclusive(&g_wndLock);
+
+    ScopedHookGuard guard;
+    if (curEx != desiredEx && g_origSetWindowLongPtrW)
+        g_origSetWindowLongPtrW(hwnd, GWL_EXSTYLE, desiredEx);
+
+    BOOL cloakVal = TRUE;
+    DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloakVal, sizeof(cloakVal));
+}
+
+static void RecordOrigExStyleAndCloak(HWND hwnd, LONG_PTR origExPassed, bool hadVisibleBit)
+{
+    AcquireSRWLockExclusive(&g_wndLock);
+    if (TrackedWnd* e = FindOrAllocTrackedLocked(hwnd))
+    {
+        e->origExStyle = origExPassed;
+        e->hasOrigExStyle = true;
+        if (hadVisibleBit && !g_gameStarted.load(std::memory_order_acquire))
+            e->shownBeforeGame = true;
+    }
+    ReleaseSRWLockExclusive(&g_wndLock);
+
+    ScopedHookGuard guard;
+    LONG_PTR desiredEx = MakeCloakedExStyle(origExPassed);
+    if (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) != desiredEx && g_origSetWindowLongPtrW)
+        g_origSetWindowLongPtrW(hwnd, GWL_EXSTYLE, desiredEx);
+
+    BOOL cloakVal = TRUE;
+    DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloakVal, sizeof(cloakVal));
+}
+
+// Forward declaration for RevealAllWindows -> ForegroundMainWindow.
+static void ForegroundMainWindow();
+
+static void RevealAllWindows()
+{
+    if (g_revealed.exchange(true, std::memory_order_acq_rel))
+        return;
+
+    TrackedWnd trackedCopy[kMaxTrackedWnds];
+    SavedTrayIcon trayCopy[kMaxTrayIcons];
+
+    AcquireSRWLockShared(&g_wndLock);
+    memcpy(trackedCopy, g_tracked, sizeof(trackedCopy));
+    memcpy(trayCopy, g_trayIcons, sizeof(trayCopy));
+    ReleaseSRWLockShared(&g_wndLock);
+
+    int uncloakedCount = 0;
+    {
+        ScopedHookGuard guard;
+        for (int i = 0; i < kMaxTrackedWnds; ++i)
+        {
+            const TrackedWnd& w = trackedCopy[i];
+            if (!w.hwnd || w.exemptOverlay || !IsWindow(w.hwnd)) continue;
+
+            if (w.hasOrigExStyle && g_origSetWindowLongPtrW)
+                g_origSetWindowLongPtrW(w.hwnd, GWL_EXSTYLE, w.origExStyle);
+
+            BOOL cloakVal = FALSE;
+            DwmSetWindowAttribute(w.hwnd, DWMWA_CLOAK, &cloakVal, sizeof(cloakVal));
+
+            if (g_origSetWindowPos)
+                g_origSetWindowPos(w.hwnd, nullptr, 0, 0, 0, 0,
+                                   SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+
+            if (w.shownBeforeGame && g_origShowWindow)
+                g_origShowWindow(w.hwnd, SW_SHOWNORMAL);
+
+            ++uncloakedCount;
+        }
+
+        if (g_origShellNotifyIconW)
+        {
+            for (int i = 0; i < kMaxTrayIcons; ++i)
+            {
+                if (!trayCopy[i].valid) continue;
+                if (trayCopy[i].nid.hWnd && IsWindow(trayCopy[i].nid.hWnd))
+                    g_origShellNotifyIconW(NIM_ADD, &trayCopy[i].nid);
+            }
+        }
+    }
+
+    Log("RevealAllWindows: uncloaked %d window(s)", uncloakedCount);
+    ForegroundMainWindow();
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Qt5Qml hook: captures BackgroudStageScheduler QObject*.
+// ---------------------------------------------------------------------------------------------------
+static void TryResolveQtSymbolsImmediate();
+
 static void Hooked_SetContextProperty(void* qmlContextThis, const void* qstringRef, void* qobject)
 {
     __try
     {
+        if (!g_utf16 || !g_origSetCtx)
+            TryResolveQtSymbolsImmediate();
+
         if (!g_targetObj.load(std::memory_order_acquire) && g_utf16 && qstringRef)
         {
             const wchar_t* name = g_utf16(qstringRef);
@@ -138,7 +551,6 @@ static void Hooked_SetContextProperty(void* qmlContextThis, const void* qstringR
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
-        // Never let a probe fault cross back into the launcher.
     }
 
     if (g_origSetCtx)
@@ -146,10 +558,289 @@ static void Hooked_SetContextProperty(void* qmlContextThis, const void* qstringR
 }
 
 // ---------------------------------------------------------------------------------------------------
-// Overwrite one IAT slot with the hook, flipping page protection around the write. Returns true on success.
+// Win32 windowing & tray IAT hooks (Ghost Mode).
+// ---------------------------------------------------------------------------------------------------
+static HWND WINAPI Hooked_CreateWindowExW(
+    DWORD dwExStyle, LPCWSTR lpClassName, LPCWSTR lpWindowName, DWORD dwStyle,
+    int X, int Y, int nWidth, int nHeight,
+    HWND hWndParent, HMENU hMenu, HINSTANCE hInstance, LPVOID lpParam)
+{
+    if (t_inHook || !g_cloakMode.load(std::memory_order_acquire) || g_revealed.load(std::memory_order_acquire))
+    {
+        return g_origCreateWindowExW(dwExStyle, lpClassName, lpWindowName, dwStyle,
+                                     X, Y, nWidth, nHeight, hWndParent, hMenu, hInstance, lpParam);
+    }
+
+    bool preCloakCandidate = false;
+    DWORD origExPassed = dwExStyle;
+    bool hadVisibleBit = (dwStyle & WS_VISIBLE) != 0;
+
+    if ((dwStyle & WS_CHILD) == 0 && hWndParent != HWND_MESSAGE &&
+        !g_gameStarted.load(std::memory_order_acquire) && !IsExternalProcessHwnd(hWndParent))
+    {
+        preCloakCandidate = true;
+        dwExStyle = static_cast<DWORD>(MakeCloakedExStyle(static_cast<LONG_PTR>(dwExStyle)));
+        if (hadVisibleBit)
+            dwStyle &= ~WS_VISIBLE; // Defer WS_VISIBLE until after DWMWA_CLOAK = 1
+    }
+
+    HWND hwnd = nullptr;
+    {
+        ScopedHookGuard guard;
+        hwnd = g_origCreateWindowExW(dwExStyle, lpClassName, lpWindowName, dwStyle,
+                                     X, Y, nWidth, nHeight, hWndParent, hMenu, hInstance, lpParam);
+    }
+
+    if (hwnd && preCloakCandidate)
+    {
+        if (GetAncestor(hwnd, GA_PARENT) == GetDesktopWindow())
+        {
+            RecordOrigExStyleAndCloak(hwnd, static_cast<LONG_PTR>(origExPassed), hadVisibleBit);
+            if (hadVisibleBit && g_origShowWindow)
+            {
+                ScopedHookGuard guard;
+                g_origShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+    }
+
+    return hwnd;
+}
+
+static LONG_PTR WINAPI Hooked_SetWindowLongPtrW(HWND hwnd, int nIndex, LONG_PTR dwNewLong)
+{
+    if (t_inHook)
+        return g_origSetWindowLongPtrW(hwnd, nIndex, dwNewLong);
+
+    if (nIndex == GWLP_HWNDPARENT && dwNewLong != 0 && IsExternalProcessHwnd(reinterpret_cast<HWND>(dwNewLong)))
+    {
+        MarkExemptOverlayAndUncloak(hwnd, true);
+        return g_origSetWindowLongPtrW(hwnd, nIndex, dwNewLong);
+    }
+
+    if (nIndex == GWL_EXSTYLE && ShouldCloakWindow(hwnd, false))
+    {
+        AcquireSRWLockExclusive(&g_wndLock);
+        if (TrackedWnd* e = FindOrAllocTrackedLocked(hwnd))
+        {
+            e->origExStyle = dwNewLong;
+            e->hasOrigExStyle = true;
+        }
+        ReleaseSRWLockExclusive(&g_wndLock);
+
+        LONG_PTR cloakedEx = MakeCloakedExStyle(dwNewLong);
+        ScopedHookGuard guard;
+        return g_origSetWindowLongPtrW(hwnd, nIndex, cloakedEx);
+    }
+
+    return g_origSetWindowLongPtrW(hwnd, nIndex, dwNewLong);
+}
+
+static LONG WINAPI Hooked_SetWindowLongW(HWND hwnd, int nIndex, LONG dwNewLong)
+{
+    if (t_inHook)
+        return g_origSetWindowLongW(hwnd, nIndex, dwNewLong);
+
+    if (nIndex == GWL_EXSTYLE && ShouldCloakWindow(hwnd, false))
+    {
+        AcquireSRWLockExclusive(&g_wndLock);
+        if (TrackedWnd* e = FindOrAllocTrackedLocked(hwnd))
+        {
+            e->origExStyle = static_cast<LONG_PTR>(static_cast<DWORD>(dwNewLong));
+            e->hasOrigExStyle = true;
+        }
+        ReleaseSRWLockExclusive(&g_wndLock);
+
+        LONG cloakedEx = static_cast<LONG>(MakeCloakedExStyle(static_cast<LONG_PTR>(static_cast<DWORD>(dwNewLong))));
+        ScopedHookGuard guard;
+        return g_origSetWindowLongW(hwnd, nIndex, cloakedEx);
+    }
+
+    return g_origSetWindowLongW(hwnd, nIndex, dwNewLong);
+}
+
+static BOOL WINAPI Hooked_ShowWindow(HWND hwnd, int nCmdShow)
+{
+    if (t_inHook)
+        return g_origShowWindow(hwnd, nCmdShow);
+
+    if (nCmdShow != SW_HIDE && ShouldCloakWindow(hwnd, true))
+    {
+        CloakHwnd(hwnd, true);
+        switch (nCmdShow)
+        {
+            case SW_SHOWNORMAL:
+            case SW_SHOW:
+            case SW_RESTORE:
+            case SW_SHOWDEFAULT:
+            case SW_SHOWMAXIMIZED:
+            case SW_SHOWMINIMIZED:
+            case SW_MINIMIZE:
+                nCmdShow = SW_SHOWNOACTIVATE;
+                break;
+            default:
+                break;
+        }
+    }
+
+    ScopedHookGuard guard;
+    return g_origShowWindow(hwnd, nCmdShow);
+}
+
+static BOOL WINAPI Hooked_SetWindowPos(HWND hwnd, HWND hWndInsertAfter, int X, int Y, int cx, int cy, UINT uFlags)
+{
+    if (t_inHook)
+        return g_origSetWindowPos(hwnd, hWndInsertAfter, X, Y, cx, cy, uFlags);
+
+    bool isShowing = (uFlags & SWP_SHOWWINDOW) != 0;
+    if (ShouldCloakWindow(hwnd, isShowing))
+    {
+        CloakHwnd(hwnd, isShowing);
+        uFlags |= SWP_NOACTIVATE;
+        if (hWndInsertAfter == HWND_TOPMOST || hWndInsertAfter == HWND_TOP)
+        {
+            hWndInsertAfter = HWND_NOTOPMOST;
+            uFlags |= SWP_NOZORDER;
+        }
+    }
+
+    ScopedHookGuard guard;
+    return g_origSetWindowPos(hwnd, hWndInsertAfter, X, Y, cx, cy, uFlags);
+}
+
+static BOOL WINAPI Hooked_SetWindowPlacement(HWND hwnd, const WINDOWPLACEMENT* lpwndpl)
+{
+    if (t_inHook || !lpwndpl)
+        return g_origSetWindowPlacement(hwnd, lpwndpl);
+
+    if (ShouldCloakWindow(hwnd, lpwndpl->showCmd != SW_HIDE))
+    {
+        CloakHwnd(hwnd, lpwndpl->showCmd != SW_HIDE);
+        WINDOWPLACEMENT copy = *lpwndpl;
+        if (copy.showCmd != SW_HIDE)
+            copy.showCmd = SW_SHOWNOACTIVATE;
+        ScopedHookGuard guard;
+        return g_origSetWindowPlacement(hwnd, &copy);
+    }
+
+    return g_origSetWindowPlacement(hwnd, lpwndpl);
+}
+
+static BOOL WINAPI Hooked_SetForegroundWindow(HWND hwnd)
+{
+    if (t_inHook)
+        return g_origSetForegroundWindow(hwnd);
+    if (ShouldCloakWindow(hwnd, false))
+        return TRUE;
+    return g_origSetForegroundWindow(hwnd);
+}
+
+static VOID WINAPI Hooked_SwitchToThisWindow(HWND hwnd, BOOL fUnknown)
+{
+    if (t_inHook)
+    {
+        g_origSwitchToThisWindow(hwnd, fUnknown);
+        return;
+    }
+    if (ShouldCloakWindow(hwnd, false))
+        return;
+    g_origSwitchToThisWindow(hwnd, fUnknown);
+}
+
+static BOOL WINAPI Hooked_FlashWindow(HWND hwnd, BOOL bInvert)
+{
+    if (t_inHook)
+        return g_origFlashWindow(hwnd, bInvert);
+    if (ShouldCloakWindow(hwnd, false))
+        return FALSE;
+    return g_origFlashWindow(hwnd, bInvert);
+}
+
+static BOOL WINAPI Hooked_FlashWindowEx(PFLASHWINFO pfwi)
+{
+    if (t_inHook || !pfwi)
+        return g_origFlashWindowEx(pfwi);
+    if (ShouldCloakWindow(pfwi->hwnd, false))
+        return FALSE;
+    return g_origFlashWindowEx(pfwi);
+}
+
+static HWND WINAPI Hooked_SetParent(HWND hWndChild, HWND hWndNewParent)
+{
+    if (!t_inHook && hWndNewParent && IsExternalProcessHwnd(hWndNewParent))
+    {
+        Log("SetParent(%p, external %p): exempting in-game overlay window", hWndChild, hWndNewParent);
+        MarkExemptOverlayAndUncloak(hWndChild, true);
+    }
+    return g_origSetParent(hWndChild, hWndNewParent);
+}
+
+static int WINAPI Hooked_MessageBoxW(HWND hWnd, LPCWSTR lpText, LPCWSTR lpCaption, UINT uType)
+{
+    if (!t_inHook && g_cloakMode.load(std::memory_order_acquire) && !g_revealed.load(std::memory_order_acquire))
+    {
+        Log("MessageBoxW intercepted while cloaked; auto-revealing launcher");
+        RevealAllWindows();
+    }
+    return g_origMessageBoxW(hWnd, lpText, lpCaption, uType);
+}
+
+static BOOL WINAPI Hooked_ShellNotifyIconW(DWORD dwMessage, PNOTIFYICONDATAW lpData)
+{
+    if (t_inHook || !lpData || !g_cloakMode.load(std::memory_order_acquire) || g_revealed.load(std::memory_order_acquire))
+        return g_origShellNotifyIconW(dwMessage, lpData);
+
+    AcquireSRWLockExclusive(&g_wndLock);
+    if (dwMessage == NIM_ADD || dwMessage == NIM_MODIFY)
+    {
+        int slot = -1;
+        for (int i = 0; i < kMaxTrayIcons; ++i)
+        {
+            if (g_trayIcons[i].valid &&
+                g_trayIcons[i].nid.hWnd == lpData->hWnd &&
+                g_trayIcons[i].nid.uID  == lpData->uID)
+            {
+                slot = i;
+                break;
+            }
+            if (slot < 0 && !g_trayIcons[i].valid)
+                slot = i;
+        }
+        if (slot >= 0)
+        {
+            g_trayIcons[slot].valid = true;
+            memset(&g_trayIcons[slot].nid, 0, sizeof(NOTIFYICONDATAW));
+            DWORD copySize = lpData->cbSize;
+            if (copySize == 0 || copySize > sizeof(NOTIFYICONDATAW))
+                copySize = sizeof(NOTIFYICONDATAW);
+            memcpy(&g_trayIcons[slot].nid, lpData, copySize);
+            g_trayIcons[slot].nid.cbSize = copySize;
+        }
+    }
+    else if (dwMessage == NIM_DELETE)
+    {
+        for (int i = 0; i < kMaxTrayIcons; ++i)
+        {
+            if (g_trayIcons[i].valid &&
+                g_trayIcons[i].nid.hWnd == lpData->hWnd &&
+                g_trayIcons[i].nid.uID  == lpData->uID)
+            {
+                g_trayIcons[i].valid = false;
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&g_wndLock);
+    return TRUE;
+}
+
+// ---------------------------------------------------------------------------------------------------
+// IAT patching machinery (thread-safe via g_hookLock, idempotent).
 // ---------------------------------------------------------------------------------------------------
 static bool PatchIatSlot(IMAGE_THUNK_DATA* addrThunk, void* hook)
 {
+    if (reinterpret_cast<void*>(addrThunk->u1.Function) == hook)
+        return true;
+
     DWORD oldProt = 0;
     if (!VirtualProtect(&addrThunk->u1.Function, sizeof(void*), PAGE_READWRITE, &oldProt))
         return false;
@@ -158,91 +849,179 @@ static bool PatchIatSlot(IMAGE_THUNK_DATA* addrThunk, void* hook)
     return true;
 }
 
-// ---------------------------------------------------------------------------------------------------
-// Patch the IAT entry for (dllName!funcMangled) inside a single loaded module. Returns true if the
-// import was found and redirected. Handles both the normal case (an import-name table exists, matched by
-// name) and the bound-imports case (OriginalFirstThunk == 0, so FirstThunk already holds resolved VAs —
-// there is no name table to read, and it is matched by comparing the resolved target address instead).
-// ---------------------------------------------------------------------------------------------------
-static bool HookIatInModule(HMODULE hModule, const char* dllName, const char* funcMangled, void* hook)
+struct IatHookSpec
 {
-    auto base = reinterpret_cast<BYTE*>(hModule);
-    auto dos  = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
-    auto nt = reinterpret_cast<IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+    const char* dllName;
+    const char* funcName;
+    void*       origAddr;
+    void*       hookAddr;
+};
 
-    DWORD impRva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
-    if (!impRva) return false;
+static int HookIatSpecsInModule(HMODULE hModule, const IatHookSpec* specs, int specCount)
+{
+    if (!hModule || hModule == g_selfModule || !specs || specCount <= 0)
+        return 0;
 
-    // Resolve the real target address once so bound imports (no name table) can be matched by address.
-    void* targetAddr = nullptr;
-    if (HMODULE hDll = GetModuleHandleA(dllName))
-        targetAddr = reinterpret_cast<void*>(GetProcAddress(hDll, funcMangled));
-
-    bool hooked = false;
-    for (auto imp = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + impRva); imp->Name; ++imp)
+    int hookedCount = 0;
+    AcquireSRWLockExclusive(&g_hookLock);
+    __try
     {
-        const char* name = reinterpret_cast<const char*>(base + imp->Name);
-        if (_stricmp(name, dllName) != 0) continue;
+        auto base = reinterpret_cast<BYTE*>(hModule);
+        auto dos  = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE) __leave;
+        auto nt = reinterpret_cast<IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+        if (nt->Signature != IMAGE_NT_SIGNATURE) __leave;
 
-        auto addrThunk = reinterpret_cast<IMAGE_THUNK_DATA*>(base + imp->FirstThunk);
+        DWORD impRva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
+        if (!impRva) __leave;
 
-        if (imp->OriginalFirstThunk)
+        for (auto imp = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + impRva); imp->Name; ++imp)
         {
-            // Normal case: the import-name table (OriginalFirstThunk) still holds name RVAs; match by name.
-            auto nameThunk = reinterpret_cast<IMAGE_THUNK_DATA*>(base + imp->OriginalFirstThunk);
-            for (; nameThunk->u1.AddressOfData; ++nameThunk, ++addrThunk)
+            const char* modName = reinterpret_cast<const char*>(base + imp->Name);
+
+            bool anyMatch = false;
+            for (int s = 0; s < specCount; ++s)
             {
-                if (nameThunk->u1.Ordinal & IMAGE_ORDINAL_FLAG) continue; // imported by ordinal, skip
-                auto ibn = reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(base + nameThunk->u1.AddressOfData);
-                if (strcmp(reinterpret_cast<const char*>(ibn->Name), funcMangled) != 0) continue;
-                if (PatchIatSlot(addrThunk, hook)) hooked = true;
+                if (_stricmp(modName, specs[s].dllName) == 0) { anyMatch = true; break; }
             }
-        }
-        else if (targetAddr)
-        {
-            // Bound-imports case: no name table — FirstThunk holds resolved addresses. Match by address so
-            // we never dereference a resolved VA as if it were an IMAGE_IMPORT_BY_NAME RVA (would crash).
-            for (; addrThunk->u1.Function; ++addrThunk)
+            if (!anyMatch) continue;
+
+            auto addrThunk = reinterpret_cast<IMAGE_THUNK_DATA*>(base + imp->FirstThunk);
+            if (imp->OriginalFirstThunk)
             {
-                if (reinterpret_cast<void*>(addrThunk->u1.Function) != targetAddr) continue;
-                if (PatchIatSlot(addrThunk, hook)) hooked = true;
+                auto nameThunk = reinterpret_cast<IMAGE_THUNK_DATA*>(base + imp->OriginalFirstThunk);
+                for (; nameThunk->u1.AddressOfData; ++nameThunk, ++addrThunk)
+                {
+                    if (nameThunk->u1.Ordinal & IMAGE_ORDINAL_FLAG) continue;
+                    auto ibn = reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(base + nameThunk->u1.AddressOfData);
+                    const char* impFunc = reinterpret_cast<const char*>(ibn->Name);
+
+                    for (int s = 0; s < specCount; ++s)
+                    {
+                        if (_stricmp(modName, specs[s].dllName) != 0) continue;
+                        if (strcmp(impFunc, specs[s].funcName) != 0) continue;
+                        if (PatchIatSlot(addrThunk, specs[s].hookAddr))
+                            ++hookedCount;
+                        break;
+                    }
+                }
+            }
+            else
+            {
+                for (; addrThunk->u1.Function; ++addrThunk)
+                {
+                    void* cur = reinterpret_cast<void*>(addrThunk->u1.Function);
+                    for (int s = 0; s < specCount; ++s)
+                    {
+                        if (!specs[s].origAddr || cur != specs[s].origAddr) continue;
+                        if (_stricmp(modName, specs[s].dllName) != 0) continue;
+                        if (PatchIatSlot(addrThunk, specs[s].hookAddr))
+                            ++hookedCount;
+                        break;
+                    }
+                }
             }
         }
     }
-    return hooked;
-}
-
-// Hook the import in the main executable first (the launcher's own QmlView wrapper is the caller), then
-// sweep every other loaded module so a vendor sub-DLL caller is covered too.
-static int HookAllModules()
-{
-    int count = 0;
-    if (HookIatInModule(GetModuleHandleW(nullptr), "Qt5Qml.dll", kSym_setContextProperty,
-                        reinterpret_cast<void*>(&Hooked_SetContextProperty)))
-        ++count;
-
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
-    if (snap != INVALID_HANDLE_VALUE)
+    __except (EXCEPTION_EXECUTE_HANDLER)
     {
-        MODULEENTRY32W me{};
-        me.dwSize = sizeof(me);
-        if (Module32FirstW(snap, &me))
-        {
-            do
-            {
-                if (me.hModule == GetModuleHandleW(nullptr)) continue;
-                if (HookIatInModule(me.hModule, "Qt5Qml.dll", kSym_setContextProperty,
-                                    reinterpret_cast<void*>(&Hooked_SetContextProperty)))
-                    ++count;
-            } while (Module32NextW(snap, &me));
-        }
-        CloseHandle(snap);
     }
-    return count;
+    ReleaseSRWLockExclusive(&g_hookLock);
+    return hookedCount;
 }
 
+static int HookQmlInModule(HMODULE hModule)
+{
+    IatHookSpec spec{
+        "Qt5Qml.dll",
+        kSym_setContextProperty,
+        reinterpret_cast<void*>(g_origSetCtx),
+        reinterpret_cast<void*>(&Hooked_SetContextProperty)
+    };
+    return HookIatSpecsInModule(hModule, &spec, 1);
+}
+
+static int HookWindowingInModule(HMODULE hModule)
+{
+    if (!g_cloakMode.load(std::memory_order_acquire) || g_revealed.load(std::memory_order_acquire))
+        return 0;
+
+    IatHookSpec specs[13];
+    int n = 0;
+    auto add = [&](const char* dll, const char* fn, void* orig, void* hook)
+    {
+        if (orig && hook) specs[n++] = IatHookSpec{ dll, fn, orig, hook };
+    };
+
+    add("user32.dll",  "CreateWindowExW",    reinterpret_cast<void*>(g_origCreateWindowExW),    reinterpret_cast<void*>(&Hooked_CreateWindowExW));
+    add("user32.dll",  "ShowWindow",         reinterpret_cast<void*>(g_origShowWindow),         reinterpret_cast<void*>(&Hooked_ShowWindow));
+    add("user32.dll",  "SetWindowPos",       reinterpret_cast<void*>(g_origSetWindowPos),       reinterpret_cast<void*>(&Hooked_SetWindowPos));
+    add("user32.dll",  "SetWindowPlacement", reinterpret_cast<void*>(g_origSetWindowPlacement), reinterpret_cast<void*>(&Hooked_SetWindowPlacement));
+    add("user32.dll",  "SetWindowLongPtrW",  reinterpret_cast<void*>(g_origSetWindowLongPtrW),  reinterpret_cast<void*>(&Hooked_SetWindowLongPtrW));
+    add("user32.dll",  "SetWindowLongW",     reinterpret_cast<void*>(g_origSetWindowLongW),     reinterpret_cast<void*>(&Hooked_SetWindowLongW));
+    add("user32.dll",  "SetForegroundWindow",reinterpret_cast<void*>(g_origSetForegroundWindow),reinterpret_cast<void*>(&Hooked_SetForegroundWindow));
+    add("user32.dll",  "SwitchToThisWindow", reinterpret_cast<void*>(g_origSwitchToThisWindow), reinterpret_cast<void*>(&Hooked_SwitchToThisWindow));
+    add("user32.dll",  "FlashWindow",        reinterpret_cast<void*>(g_origFlashWindow),        reinterpret_cast<void*>(&Hooked_FlashWindow));
+    add("user32.dll",  "FlashWindowEx",      reinterpret_cast<void*>(g_origFlashWindowEx),      reinterpret_cast<void*>(&Hooked_FlashWindowEx));
+    add("user32.dll",  "SetParent",          reinterpret_cast<void*>(g_origSetParent),          reinterpret_cast<void*>(&Hooked_SetParent));
+    add("user32.dll",  "MessageBoxW",        reinterpret_cast<void*>(g_origMessageBoxW),        reinterpret_cast<void*>(&Hooked_MessageBoxW));
+    add("shell32.dll", "Shell_NotifyIconW",  reinterpret_cast<void*>(g_origShellNotifyIconW),   reinterpret_cast<void*>(&Hooked_ShellNotifyIconW));
+
+    return HookIatSpecsInModule(hModule, specs, n);
+}
+
+// ---------------------------------------------------------------------------------------------------
+// ntdll DLL-load notification callback (catches qwindows.dll BEFORE Qt creates any window/tray).
+// ---------------------------------------------------------------------------------------------------
+static VOID CALLBACK OnDllNotification(ULONG reason, const PW_LDR_DLL_NOTIFICATION_DATA* data, PVOID)
+{
+    if (reason != kLdrDllNotificationReasonLoaded || !data || !data->Loaded.DllBase)
+        return;
+
+    auto hMod = reinterpret_cast<HMODULE>(data->Loaded.DllBase);
+    if (hMod == g_selfModule)
+        return;
+
+    const PW_UNICODE_STRING* base = data->Loaded.BaseDllName;
+    const wchar_t* baseBuf = (base && base->Buffer) ? base->Buffer : nullptr;
+    size_t baseChars = (base && base->Buffer) ? (base->Length / sizeof(wchar_t)) : 0;
+
+    if (baseBuf && IsSystemCoreDllName(baseBuf, baseChars))
+        return;
+
+    if (!g_utf16 || !g_invoke || !g_origSetCtx)
+        TryResolveQtSymbolsImmediate();
+
+    int qmlHooks = HookQmlInModule(hMod);
+    int winHooks = HookWindowingInModule(hMod);
+    if (qmlHooks > 0 || winHooks > 0)
+    {
+        wchar_t nameCopy[128] = L"<unknown>";
+        if (baseBuf && baseChars > 0)
+        {
+            size_t copyLen = baseChars < 127 ? baseChars : 127;
+            wcsncpy_s(nameCopy, baseBuf, copyLen);
+            nameCopy[copyLen] = L'\0';
+        }
+        Log("LdrDllNotification hooked '%ls' (qml=%d, win=%d)", nameCopy, qmlHooks, winHooks);
+    }
+}
+
+static void RegisterDllNotifications()
+{
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (!ntdll) return;
+    auto regFn = reinterpret_cast<LdrRegisterDllNotificationFn>(
+        GetProcAddress(ntdll, "LdrRegisterDllNotification"));
+    if (!regFn) return;
+
+    LONG st = regFn(0, &OnDllNotification, nullptr, &g_dllNotifyCookie);
+    if (st != 0)
+        g_dllNotifyCookie = nullptr;
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Symbol resolution & configuration.
 // ---------------------------------------------------------------------------------------------------
 static void ResolveConfigFromEnv()
 {
@@ -260,6 +1039,20 @@ static void ResolveConfigFromEnv()
         _snwprintf_s(g_eventName, _countof(g_eventName), _TRUNCATE, L"Local\\PwAutoClick_%lu",
                      GetCurrentProcessId());
 
+    n = GetEnvironmentVariableW(L"PWAC_LOADED_EVENT", g_loadedEventName, 256);
+    if (n == 0 || n >= 256) g_loadedEventName[0] = L'\0';
+
+    n = GetEnvironmentVariableW(L"PWAC_GAME_STARTED_EVENT", g_gameEventName, 256);
+    if (n == 0 || n >= 256) g_gameEventName[0] = L'\0';
+
+    n = GetEnvironmentVariableW(L"PWAC_REVEAL_EVENT", g_revealEventName, 256);
+    if (n == 0 || n >= 256) g_revealEventName[0] = L'\0';
+
+    wchar_t cloakBuf[16] = L"";
+    n = GetEnvironmentVariableW(L"PWAC_CLOAK", cloakBuf, _countof(cloakBuf));
+    g_cloakMode.store(n > 0 && (cloakBuf[0] == L'1' || cloakBuf[0] == L't' || cloakBuf[0] == L'T'),
+                      std::memory_order_release);
+
     n = GetEnvironmentVariableW(L"PWAC_LOG", g_logPath, MAX_PATH);
     if (n == 0 || n >= MAX_PATH)
     {
@@ -270,47 +1063,105 @@ static void ResolveConfigFromEnv()
     }
 }
 
-static bool ResolveQtSymbols()
+static void ResolveWin32Originals()
 {
-    HMODULE core = GetModuleHandleW(L"Qt5Core.dll");
-    HMODULE qml  = GetModuleHandleW(L"Qt5Qml.dll");
-    // The launcher statically imports both, so they are already mapped by the time we are injected; a
-    // short retry only guards against being injected unusually early.
-    for (int i = 0; (!core || !qml) && i < 100; ++i)
+    if (HMODULE u32 = GetModuleHandleW(L"user32.dll"))
+    {
+        g_origCreateWindowExW     = reinterpret_cast<CreateWindowExWFn>(GetProcAddress(u32, "CreateWindowExW"));
+        g_origShowWindow          = reinterpret_cast<ShowWindowFn>(GetProcAddress(u32, "ShowWindow"));
+        g_origSetWindowPos        = reinterpret_cast<SetWindowPosFn>(GetProcAddress(u32, "SetWindowPos"));
+        g_origSetWindowPlacement  = reinterpret_cast<SetWindowPlacementFn>(GetProcAddress(u32, "SetWindowPlacement"));
+        g_origSetWindowLongPtrW   = reinterpret_cast<SetWindowLongPtrWFn>(GetProcAddress(u32, "SetWindowLongPtrW"));
+        g_origSetWindowLongW      = reinterpret_cast<SetWindowLongWFn>(GetProcAddress(u32, "SetWindowLongW"));
+        g_origSetForegroundWindow = reinterpret_cast<SetForegroundWindowFn>(GetProcAddress(u32, "SetForegroundWindow"));
+        g_origSwitchToThisWindow  = reinterpret_cast<SwitchToThisWindowFn>(GetProcAddress(u32, "SwitchToThisWindow"));
+        g_origFlashWindow         = reinterpret_cast<FlashWindowFn>(GetProcAddress(u32, "FlashWindow"));
+        g_origFlashWindowEx       = reinterpret_cast<FlashWindowExFn>(GetProcAddress(u32, "FlashWindowEx"));
+        g_origSetParent           = reinterpret_cast<SetParentFn>(GetProcAddress(u32, "SetParent"));
+        g_origMessageBoxW         = reinterpret_cast<MessageBoxWFn>(GetProcAddress(u32, "MessageBoxW"));
+    }
+    if (HMODULE sh32 = GetModuleHandleW(L"shell32.dll"))
+    {
+        g_origShellNotifyIconW = reinterpret_cast<ShellNotifyIconWFn>(GetProcAddress(sh32, "Shell_NotifyIconW"));
+    }
+}
+
+static void TryResolveQtSymbolsImmediate()
+{
+    if (HMODULE core = GetModuleHandleW(L"Qt5Core.dll"))
+    {
+        if (!g_utf16)  g_utf16  = reinterpret_cast<Utf16Fn>(GetProcAddress(core, kSym_utf16));
+        if (!g_invoke) g_invoke = reinterpret_cast<InvokeMethodFn>(GetProcAddress(core, kSym_invokeMethod));
+    }
+    if (HMODULE qml = GetModuleHandleW(L"Qt5Qml.dll"))
+    {
+        if (!g_origSetCtx) g_origSetCtx = reinterpret_cast<SetCtxPropFn>(GetProcAddress(qml, kSym_setContextProperty));
+    }
+}
+
+static bool ResolveQtSymbolsWithRetry()
+{
+    TryResolveQtSymbolsImmediate();
+    for (int i = 0; (!g_utf16 || !g_invoke || !g_origSetCtx) && i < 100; ++i)
     {
         Sleep(50);
-        if (!core) core = GetModuleHandleW(L"Qt5Core.dll");
-        if (!qml)  qml  = GetModuleHandleW(L"Qt5Qml.dll");
+        TryResolveQtSymbolsImmediate();
     }
-    if (!core || !qml)
-    {
-        Log("Qt modules not found (Qt5Core=%p Qt5Qml=%p)", core, qml);
-        return false;
-    }
-
-    g_utf16      = reinterpret_cast<Utf16Fn>(GetProcAddress(core, kSym_utf16));
-    g_invoke     = reinterpret_cast<InvokeMethodFn>(GetProcAddress(core, kSym_invokeMethod));
-    g_origSetCtx = reinterpret_cast<SetCtxPropFn>(GetProcAddress(qml, kSym_setContextProperty));
-
     Log("resolved utf16=%p invokeMethod=%p setContextProperty=%p", g_utf16, g_invoke, g_origSetCtx);
     return g_utf16 && g_invoke && g_origSetCtx;
 }
 
+static void HookAllModulesSweep()
+{
+    HMODULE mainMod = GetModuleHandleW(nullptr);
+    int qmlTotal = HookQmlInModule(mainMod);
+    int winTotal = HookWindowingInModule(mainMod);
+
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+    if (snap != INVALID_HANDLE_VALUE)
+    {
+        MODULEENTRY32W me{};
+        me.dwSize = sizeof(me);
+        if (Module32FirstW(snap, &me))
+        {
+            do
+            {
+                if (me.hModule == mainMod || me.hModule == g_selfModule) continue;
+                if (IsSystemCoreDllName(me.szModule, wcslen(me.szModule))) continue;
+                qmlTotal += HookQmlInModule(me.hModule);
+                winTotal += HookWindowingInModule(me.hModule);
+            } while (Module32NextW(snap, &me));
+        }
+        CloseHandle(snap);
+    }
+    Log("HookAllModulesSweep: qmlSlots=%d winSlots=%d", qmlTotal, winTotal);
+}
+
+static BOOL CALLBACK EnumCloakExistingProc(HWND hwnd, LPARAM)
+{
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != GetCurrentProcessId()) return TRUE;
+    bool vis = IsWindowVisible(hwnd) != FALSE;
+    if (ShouldCloakWindow(hwnd, vis))
+        CloakHwnd(hwnd, vis);
+    return TRUE;
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Invoke QMetaObject::invokeMethod(BackgroudStageScheduler, "gameActionBtnClicked", QueuedConnection).
+// ---------------------------------------------------------------------------------------------------
 static bool InvokeClick()
 {
     void* target = g_targetObj.load(std::memory_order_acquire);
     if (!g_invoke || !target) return false;
 
-    // Ten default-constructed QGenericArgument()s = ten zeroed 16-byte {data=null,name=null} structs.
-    // Separate buffers avoid any aliasing if the callee writes through a by-value parameter copy. The
-    // Windows x64 ABI requires the caller-created indirect temporary for a by-value aggregate to be
-    // 16-byte aligned, so pin the alignment explicitly rather than rely on natural 8-byte alignment.
     struct alignas(16) GA { const void* data; const char* name; } ga[10];
     static_assert(sizeof(GA) == 16, "QGenericArgument must be 16 bytes");
     static_assert(alignof(GA) == 16, "QGenericArgument temporary must be 16-byte aligned");
     memset(ga, 0, sizeof(ga));
 
-    const int kQueuedConnection = 2; // Qt::QueuedConnection — marshals onto the object's GUI thread.
+    const int kQueuedConnection = 2; // Qt::QueuedConnection
     bool ok = g_invoke(target, g_method, kQueuedConnection,
                        &ga[0], &ga[1], &ga[2], &ga[3], &ga[4], &ga[5], &ga[6], &ga[7], &ga[8], &ga[9]);
     Log("invokeMethod('%s', QueuedConnection) -> %d", g_method, ok ? 1 : 0);
@@ -318,11 +1169,7 @@ static bool InvokeClick()
 }
 
 // ---------------------------------------------------------------------------------------------------
-// Bring the launcher's own main window to the foreground just before the click. See header step 4: the
-// launcher gates its start-game cover/conflict dialog's first-show on the host window having focus, so
-// without focus that show (e.g. NTE's MSI Afterburner/RTSS conflict dialog) stalls on a fixed ~118s
-// vendor timeout. We activate the window from inside the launcher process, which — with the standard
-// AttachThreadInput foreground-lock workaround — is reliable even when another app owns the foreground.
+// Bring the launcher's main window to foreground (used in classic visible mode or after Reveal).
 // ---------------------------------------------------------------------------------------------------
 struct FindMainWndCtx { DWORD pid; HWND best; long long bestArea; };
 
@@ -331,16 +1178,16 @@ static BOOL CALLBACK EnumMainWndProc(HWND hwnd, LPARAM lp)
     auto* ctx = reinterpret_cast<FindMainWndCtx*>(lp);
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
-    if (pid != ctx->pid) return TRUE;                                   // another process
-    if (!IsWindowVisible(hwnd)) return TRUE;                            // hidden helper window
-    if (GetWindow(hwnd, GW_OWNER) != nullptr) return TRUE;             // owned popup, not the main window
+    if (pid != ctx->pid) return TRUE;
+    if (!IsWindowVisible(hwnd)) return TRUE;
+    if (GetWindow(hwnd, GW_OWNER) != nullptr) return TRUE;
     if (GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) return TRUE;
 
     RECT r{};
     if (!GetWindowRect(hwnd, &r)) return TRUE;
     long long area = static_cast<long long>(r.right - r.left) * (r.bottom - r.top);
     if (area <= 0) return TRUE;
-    if (area > ctx->bestArea) { ctx->bestArea = area; ctx->best = hwnd; } // largest = the real launcher window
+    if (area > ctx->bestArea) { ctx->bestArea = area; ctx->best = hwnd; }
     return TRUE;
 }
 
@@ -360,10 +1207,10 @@ static void ForegroundMainWindow()
         return;
     }
 
-    if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+    ScopedHookGuard guard;
+    if (IsIconic(hwnd) && g_origShowWindow)
+        g_origShowWindow(hwnd, SW_RESTORE);
 
-    // Foreground-lock workaround: briefly attach this thread's input to the current foreground thread so
-    // SetForegroundWindow is honoured even when another app currently owns the foreground.
     DWORD thisThread = GetCurrentThreadId();
     HWND  hFore      = GetForegroundWindow();
     DWORD foreThread = hFore ? GetWindowThreadProcessId(hFore, nullptr) : 0;
@@ -371,12 +1218,10 @@ static void ForegroundMainWindow()
                        AttachThreadInput(thisThread, foreThread, TRUE) != 0;
 
     BringWindowToTop(hwnd);
-    BOOL sfw = SetForegroundWindow(hwnd);
+    BOOL sfw = g_origSetForegroundWindow ? g_origSetForegroundWindow(hwnd) : SetForegroundWindow(hwnd);
 
     if (attached) AttachThreadInput(thisThread, foreThread, FALSE);
 
-    // Let the GUI thread process the resulting WM_ACTIVATE BEFORE we post the click, so the start-game
-    // flow observes the host window as focused. Bounded poll (up to ~1s) plus a short settle delay.
     for (int i = 0; i < 40 && GetForegroundWindow() != hwnd; ++i) Sleep(25);
     Sleep(150);
 
@@ -384,68 +1229,159 @@ static void ForegroundMainWindow()
         hwnd, sfw ? 1 : 0, GetForegroundWindow());
 }
 
+static void SignalLoadedEventIfConfigured()
+{
+    if (!g_loadedEventName[0]) return;
+    HANDLE h = OpenEventW(EVENT_MODIFY_STATE, FALSE, g_loadedEventName);
+    if (h)
+    {
+        SetEvent(h);
+        CloseHandle(h);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Worker thread: finishes module sweep and services Ready / GameStarted / Reveal events.
+// ---------------------------------------------------------------------------------------------------
 static DWORD WINAPI WorkerThread(LPVOID)
 {
-    ResolveConfigFromEnv();
-    Log("PwAutoClick worker start: obj='%ls' method='%s' event='%ls'", g_objName, g_method, g_eventName);
+    bool cloak = g_cloakMode.load(std::memory_order_acquire);
+    Log("PwAutoClick worker start: obj='%ls' method='%s' cloak=%d event='%ls'",
+        g_objName, g_method, cloak ? 1 : 0, g_eventName);
 
-    if (!ResolveQtSymbols())
-    {
-        Log("symbol resolution failed; auto-click disabled for this launch");
-        return 0;
-    }
+    bool qtReady = ResolveQtSymbolsWithRetry();
+    HookAllModulesSweep();
 
-    int hookedModules = HookAllModules();
-    Log("installed setContextProperty IAT hook in %d module(s)", hookedModules);
+    if (cloak && !g_revealed.load(std::memory_order_acquire))
+        EnumWindows(&EnumCloakExistingProc, 0);
 
-    // A manual-reset named Event so the plugin's "ready" signal is not missed regardless of ordering.
-    HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, g_eventName);
-    if (!ev)
+    // Ensure loaded event is signalled even if pre-main didn't have it or late fallback ran.
+    SignalLoadedEventIfConfigured();
+
+    HANDLE hReady  = CreateEventW(nullptr, TRUE, FALSE, g_eventName);
+    HANDLE hGame   = g_gameEventName[0]   ? CreateEventW(nullptr, TRUE, FALSE, g_gameEventName)   : nullptr;
+    HANDLE hReveal = g_revealEventName[0] ? CreateEventW(nullptr, TRUE, FALSE, g_revealEventName) : nullptr;
+
+    if (!hReady)
     {
         Log("CreateEventW('%ls') failed err=%lu", g_eventName, GetLastError());
+        if (hGame)   CloseHandle(hGame);
+        if (hReveal) CloseHandle(hReveal);
         return 0;
     }
 
-    // Wait for the plugin to report the launcher reached "all ready, wait for start game".
-    DWORD wr = WaitForSingleObject(ev, 20 * 60 * 1000); // generous cap; process exit ends us anyway
-    if (wr != WAIT_OBJECT_0)
+    bool readyDone  = false;
+    bool gameDone   = (hGame == nullptr);
+    bool revealDone = (hReveal == nullptr);
+
+    const DWORD deadlineTick = GetTickCount() + 30 * 60 * 1000;
+
+    while (!readyDone || (cloak && (!gameDone || !revealDone)))
     {
-        Log("ready-event wait ended without signal (wr=%lu); no click", wr);
-        CloseHandle(ev);
-        return 0;
+        HANDLE waitHandles[3];
+        int    waitKinds[3]; // 0 = ready, 1 = game, 2 = reveal
+        DWORD  count = 0;
+
+        if (!readyDone)  { waitHandles[count] = hReady;  waitKinds[count] = 0; ++count; }
+        if (!gameDone)   { waitHandles[count] = hGame;   waitKinds[count] = 1; ++count; }
+        if (!revealDone) { waitHandles[count] = hReveal; waitKinds[count] = 2; ++count; }
+
+        if (count == 0) break;
+
+        DWORD now = GetTickCount();
+        DWORD remaining = (static_cast<LONG>(deadlineTick - now) > 0) ? (deadlineTick - now) : 0;
+        if (remaining == 0)
+        {
+            Log("worker wait timeout reached; exiting");
+            break;
+        }
+
+        DWORD wr = WaitForMultipleObjects(count, waitHandles, FALSE, remaining);
+        if (wr < WAIT_OBJECT_0 || wr >= WAIT_OBJECT_0 + count)
+        {
+            Log("WaitForMultipleObjects ended unexpectedly (wr=%lu err=%lu)", wr, GetLastError());
+            break;
+        }
+
+        int kind = waitKinds[wr - WAIT_OBJECT_0];
+        if (kind == 0)
+        {
+            readyDone = true;
+            Log("ready signal received");
+
+            if (!qtReady)
+                qtReady = ResolveQtSymbolsWithRetry();
+
+            for (int i = 0; i < 200 && !g_targetObj.load(std::memory_order_acquire); ++i)
+                Sleep(50);
+
+            if (!g_targetObj.load(std::memory_order_acquire))
+            {
+                Log("ready signalled but context object was never captured; no click");
+                if (cloak && !g_revealed.load(std::memory_order_acquire))
+                    RevealAllWindows();
+            }
+            else
+            {
+                // In classic (non-cloak) mode, activate before click as before. In Ghost mode,
+                // skip foreground activation on the happy path; PWAC_REVEAL_EVENT handles conflicts.
+                if (!cloak || g_revealed.load(std::memory_order_acquire))
+                    ForegroundMainWindow();
+                InvokeClick();
+            }
+
+            if (!cloak)
+                break;
+        }
+        else if (kind == 1)
+        {
+            gameDone = true;
+            g_gameStarted.store(true, std::memory_order_release);
+            Log("game-started signal received; future in-game overlay windows uncloaked");
+        }
+        else if (kind == 2)
+        {
+            revealDone = true;
+            Log("reveal signal received; uncloaking launcher");
+            RevealAllWindows();
+        }
     }
-    Log("ready signal received");
 
-    // The object is captured at QML-view creation, which precedes the ready state, but wait briefly in
-    // case of an unusual ordering.
-    for (int i = 0; i < 200 && !g_targetObj.load(std::memory_order_acquire); ++i) Sleep(50);
-    if (!g_targetObj.load(std::memory_order_acquire))
-    {
-        Log("ready signalled but context object was never captured; no click (manual fallback)");
-        CloseHandle(ev);
-        return 0;
-    }
-
-    // Bring the launcher's main window to the foreground so the start-game flow (and any conflict dialog
-    // it raises) sees the host window as focused and shows at once, instead of stalling on the launcher's
-    // ~118s no-focus timeout. Harmless on the normal path — the launcher self-minimises after the click.
-    ForegroundMainWindow();
-
-    InvokeClick();
-    CloseHandle(ev);
+    if (hReady)  CloseHandle(hReady);
+    if (hGame)   CloseHandle(hGame);
+    if (hReveal) CloseHandle(hReveal);
     return 0;
 }
 
+// ---------------------------------------------------------------------------------------------------
+// DllMain: runs synchronously inside NtTestAlert() before WinMain when injected via QueueUserAPC.
+// Strictly loader-lock-safe: zero LoadLibrary, zero CreateToolhelp32Snapshot, zero Sleep.
+// ---------------------------------------------------------------------------------------------------
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
 {
-    UNREFERENCED_PARAMETER(hModule);
     if (reason == DLL_PROCESS_ATTACH)
     {
-        // Do NOT call DisableThreadLibraryCalls: this DLL links the static CRT (/MT), which relies on the
-        // per-thread DLL_THREAD_ATTACH/DETACH notifications to initialise its per-thread state. All real work
-        // runs on the worker thread, so no heavy work happens under the loader lock here.
+        g_selfModule = hModule;
+
+        ResolveConfigFromEnv();
+        ResolveWin32Originals();
+        TryResolveQtSymbolsImmediate();
+
+        HMODULE mainMod = GetModuleHandleW(nullptr);
+        if (g_cloakMode.load(std::memory_order_acquire))
+        {
+            RegisterDllNotifications();
+            HookWindowingInModule(mainMod);
+        }
+
+        // Hook Qt5Qml::setContextProperty in the main exe immediately so QML setup is never missed.
+        HookQmlInModule(mainMod);
+
+        // Notify parent immediately that pre-main hooks are active before WinMain runs.
+        SignalLoadedEventIfConfigured();
+
         HANDLE t = CreateThread(nullptr, 0, &WorkerThread, nullptr, 0, nullptr);
-        if (!t) return FALSE; // report load failure so the injector's exit-code check reports it, not a false success
+        if (!t) return FALSE;
         CloseHandle(t);
     }
     return TRUE;

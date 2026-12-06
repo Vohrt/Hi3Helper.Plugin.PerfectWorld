@@ -305,6 +305,22 @@ public static class PerfectWorldLocalization
                 PerfectWorldLang.KoKr => "공식 런처만 열기 (수동 시작)",
                 _                     => "Open Official Launcher (Manual Click)"
             },
+            "Settings.HideLauncherTitle" => lang switch
+            {
+                PerfectWorldLang.ZhCn => "无感隐身启动（隐藏官方启动器窗口）",
+                PerfectWorldLang.ZhTw => "無感隱身啟動（隱藏官方啟動器視窗）",
+                PerfectWorldLang.JaJp => "シームレス起動（公式ランチャーを非表示）",
+                PerfectWorldLang.KoKr => "심리스 실행 (공식 런처 창 숨기기)",
+                _                     => "Seamless Launch (Hide Official Launcher)"
+            },
+            "Settings.HideLauncherDesc" => lang switch
+            {
+                PerfectWorldLang.ZhCn => "自动点击模式下全程隐身运行官方启动器并关闭其背景视频与音效，不抢焦点、不留任务栏/托盘残影；遇到冲突、更新或报错弹窗时会自动显形。游戏内登录浮层不受影响。排障时可关闭此项。",
+                PerfectWorldLang.ZhTw => "自動點擊模式下全程隱身執行官方啟動器並關閉背景影片與音效，不搶焦點、不留工作列/系統匣殘影；遇到衝突、更新或錯誤彈窗時會自動顯形。遊戲內登入浮層不受影響。排障時可關閉此項。",
+                PerfectWorldLang.JaJp => "自動クリック時に公式ランチャーを完全非表示（動画・音声オフ）で起動し、フォーカス奪取やタスクバー表示を防ぎます。競合・更新・エラー発生時は自動表示され、ゲーム内ログイン画面には影響しません。",
+                PerfectWorldLang.KoKr => "자동 클릭 모드에서 공식 런처를 완전히 숨긴 채(동영상·소리 비활성화) 실행하여 포커스 방해와 작업 표시줄 잔상을 없앱니다. 충돌·업데이트·오류 발생 시 자동으로 표시되며 게임 내 로그인 창에는 영향을 주지 않습니다.",
+                _                     => "Run the official launcher invisibly in Auto-Click mode (with /mute /disableVideo, no taskbar/tray flash or focus steal). Automatically reveals itself if a conflict, update, or error dialog needs attention; in-game login overlays stay unaffected. Turn off for troubleshooting."
+            },
             "Settings.GraphicsApiTitle" => lang switch
             {
                 PerfectWorldLang.ZhCn => "图形 API",

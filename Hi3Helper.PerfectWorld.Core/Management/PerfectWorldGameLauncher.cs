@@ -48,69 +48,79 @@ public sealed partial class PerfectWorldGameLauncher
         async Task<bool> Impl()
         {
             if (!TryGetStartingProcessFromContext(context, startArgument,
-                    out var process, out var gameExecutablePath, out var silentPlan))
+                    out var initialProcess, out var gameExecutablePath, out var silentPlan))
                 return false;
 
-            using (process)
-            {
-                bool silent = silentPlan is not null;
+            Process? activeProcess = initialProcess;
+            bool silent = silentPlan is not null;
 
-                if (silent)
+            if (silent)
+            {
+                Volatile.Write(ref _silentLaunchStartTicks, DateTime.Now.Ticks);
+                _silentLaunchSessionActive = true;
+            }
+
+            try
+            {
+                if (silent && !string.IsNullOrEmpty(silentPlan!.SettingsIniPath))
                 {
-                    Volatile.Write(ref _silentLaunchStartTicks, DateTime.Now.Ticks);
-                    _silentLaunchSessionActive = true;
+                    var settings = BuildEffectiveLauncherSettings(silentPlan);
+                    PatchLauncherSettings(silentPlan.SettingsIniPath, silentPlan.Config, settings);
+                }
+
+                long launcherLogStartLength =
+                    silent ? GetLauncherLogLength(silentPlan!.LauncherDir, silentPlan.Config) : 0;
+
+                var autoClickInjected = false;
+                if (silent && silentPlan!.AutoClick is not null)
+                {
+                    if (silentPlan.AutoClick.TryStartSuspendedAndInject(
+                            activeProcess.StartInfo, out var startedProcess, out autoClickInjected))
+                    {
+                        activeProcess.Dispose();
+                        activeProcess = startedProcess;
+                    }
+                    else
+                    {
+                        if (!TryStartProcessWithElevationFallback(activeProcess, allowShellRunAs: false))
+                            return false;
+                        autoClickInjected = silentPlan.AutoClick.Inject(activeProcess.Id);
+                    }
+                }
+                else
+                {
+                    if (!TryStartProcessWithElevationFallback(activeProcess, allowShellRunAs: true))
+                        return false;
                 }
 
                 try
                 {
-                    if (silent && !string.IsNullOrEmpty(silentPlan!.SettingsIniPath))
-                    {
-                        var settings = silentPlan.UseAutoClickSettings
-                                       && silentPlan.Config.LauncherAutoClickSilentSettings.Length > 0
-                            ? silentPlan.Config.LauncherAutoClickSilentSettings
-                            : silentPlan.Config.LauncherSilentSettings;
-                        PatchLauncherSettings(silentPlan.SettingsIniPath, silentPlan.Config, settings);
-                    }
-
-                    long launcherLogStartLength =
-                        silent ? GetLauncherLogLength(silentPlan!.LauncherDir, silentPlan.Config) : 0;
-
-                    if (!TryStartProcessWithElevationFallback(process, allowShellRunAs: silentPlan?.AutoClick is null))
-                        return false;
-
-                    try
-                    {
-                        process.PriorityBoostEnabled = isRunBoosted;
-                        process.PriorityClass = processPriority;
-                    }
-                    catch (Exception e)
-                    {
-                        SharedStatic.InstanceLogger.LogWarning(
-                            "[PWLauncher::LaunchGame] Could not set process priority (expected when target is elevated): {Msg}",
-                            e.Message);
-                    }
-
-                    // Inject the auto-click helper as early as possible (before the launcher creates its QML view).
-                    var autoClickInjected = false;
-                    if (silent && silentPlan!.AutoClick is not null)
-                        autoClickInjected = silentPlan.AutoClick.Inject(process.Id);
-
-                    _ = ReadGameLog(context, token);
-
-                    if (silent)
-                        await DriveLauncherSilentlyAsync(silentPlan!, launcherLogStartLength, autoClickInjected, token);
-                    else
-                        await WaitForProcessExitSafeAsync(process, gameExecutablePath, token);
-
-                    return true;
+                    activeProcess.PriorityBoostEnabled = isRunBoosted;
+                    activeProcess.PriorityClass = processPriority;
                 }
-                finally
+                catch (Exception e)
                 {
-                    if (silent)
-                    {
-                        _silentLaunchSessionActive = false;
-                        silentPlan!.AutoClick?.Dispose();
-                    }
+                    SharedStatic.InstanceLogger.LogWarning(
+                        "[PWLauncher::LaunchGame] Could not set process priority (expected when target is elevated): {Msg}",
+                        e.Message);
+                }
+
+                _ = ReadGameLog(context, token);
+
+                if (silent)
+                    await DriveLauncherSilentlyAsync(silentPlan!, launcherLogStartLength, autoClickInjected, token);
+                else
+                    await WaitForProcessExitSafeAsync(activeProcess, gameExecutablePath, token);
+
+                return true;
+            }
+            finally
+            {
+                activeProcess?.Dispose();
+                if (silent)
+                {
+                    _silentLaunchSessionActive = false;
+                    silentPlan!.AutoClick?.Dispose();
                 }
             }
         }
@@ -403,15 +413,17 @@ public sealed partial class PerfectWorldGameLauncher
         //   - manual: skip DLL injection and /autoplay; patch autoRun=0 and let the user click "开始游戏".
         bool wantManual    = string.Equals(settings.LaunchMode, PerfectWorldGameSettingsStore.LaunchModeManual, StringComparison.OrdinalIgnoreCase);
         bool wantAutoClick = string.Equals(settings.LaunchMode, PerfectWorldGameSettingsStore.LaunchModeAutoClick, StringComparison.OrdinalIgnoreCase);
+        bool wantHideLauncher = silent && !wantManual && settings.HideOfficialLauncher;
 
         LauncherAutoClickSession? autoClick = null;
         if (silent && wantAutoClick && string.IsNullOrEmpty(userCustomArgument)
             && config.LauncherAutoClickEnabled && !string.IsNullOrEmpty(config.LaunchArgumentsAutoClick)
-            && IsProcessElevated() && LauncherAutoClickSession.TryCreate(config, out autoClick) && autoClick is not null)
+            && IsProcessElevated() && LauncherAutoClickSession.TryCreate(config, wantHideLauncher, out autoClick)
+            && autoClick is not null)
         {
             SharedStatic.InstanceLogger.LogInformation(
-                "[PWLauncher::LaunchGame] Auto-click launch path active (DLL injection); DLL log: {Log}",
-                autoClick.DllLogPath);
+                "[PWLauncher::LaunchGame] Auto-click launch path active (pre-main DLL injection, cloak={Cloak}); DLL log: {Log}",
+                wantHideLauncher, autoClick.DllLogPath);
         }
         else
         {
@@ -426,13 +438,29 @@ public sealed partial class PerfectWorldGameLauncher
             effectiveArgument = (autoClick is not null || wantManual) && !string.IsNullOrEmpty(config.LaunchArgumentsAutoClick)
                 ? config.LaunchArgumentsAutoClick
                 : config.LaunchArguments;
+
+            if (wantHideLauncher)
+                effectiveArgument = AppendUniqueTokens(effectiveArgument, "/mute", "/disableVideo");
         }
 
-        // Append graphics API override (-dx11 / -dx12) when configured and the user did not supply custom arguments.
+        // Graphics API override:
+        //   - Direct game exe launch: append -dx11 / -dx12 directly to the client command line.
+        //   - Vendor bootstrapper launch: pass Dx11=1/0 via Config.ini [Setting] (native pw_sdk toggle) and
+        //     append gameCmd=-dx12 when explicitly requesting DX12, instead of appending bare -dx11/-dx12 to
+        //     NTEGame.exe which ignores raw UE flags.
+        string normalizedGraphicsApi = PerfectWorldGameSettingsStore.NormalizeGraphicsApi(settings.GraphicsApi);
         if (config.SupportsGraphicsApiSetting && string.IsNullOrEmpty(userCustomArgument))
         {
-            effectiveArgument = PerfectWorldGameSettingsStore.ApplyGraphicsApiArguments(
-                effectiveArgument, settings.GraphicsApi);
+            if (usingBootstrapper)
+            {
+                if (normalizedGraphicsApi == PerfectWorldGameSettingsStore.GraphicsApiDx12)
+                    effectiveArgument = AppendUniqueTokens(effectiveArgument, "gameCmd=-dx12");
+            }
+            else
+            {
+                effectiveArgument = PerfectWorldGameSettingsStore.ApplyGraphicsApiArguments(
+                    effectiveArgument, normalizedGraphicsApi);
+            }
         }
 
         var startInfo = string.IsNullOrEmpty(effectiveArgument)
@@ -458,7 +486,7 @@ public sealed partial class PerfectWorldGameLauncher
                 ? string.Empty
                 : Path.Combine(gamePath, config.LauncherSettingsIniRelativePath);
             silentPlan = new SilentLaunchPlan(launcherDir, gameExecutablePath, settingsIniPath, config, autoClick,
-                useAutoClickSettings);
+                useAutoClickSettings, wantHideLauncher && autoClick is not null, normalizedGraphicsApi);
         }
         else
         {
@@ -522,7 +550,56 @@ public sealed partial class PerfectWorldGameLauncher
     }
 
     private sealed record SilentLaunchPlan(string LauncherDir, string GameExePath, string SettingsIniPath,
-        PerfectWorldGameConfig Config, LauncherAutoClickSession? AutoClick, bool UseAutoClickSettings);
+        PerfectWorldGameConfig Config, LauncherAutoClickSession? AutoClick, bool UseAutoClickSettings,
+        bool HideOfficialLauncher, string GraphicsApi);
+
+    private static readonly string[] AutoRevealLogMarkers =
+    [
+        "showLauncherConflictAlert",
+        "hostHasFocus:0",
+        "show hardware Minimum Requirements WarningDlg",
+        "game can not run in the folder",
+        "gamePathMaxLen",
+        "Initialization error",
+        "onBeginDownLoadBadFiles",
+        "onBeginUpdateGame",
+        "will update, 6",
+        "game need update",
+        "New version found, please restart to update"
+    ];
+
+    private static string AppendUniqueTokens(string? existingArgs, params string[] tokens)
+    {
+        var parts = string.IsNullOrWhiteSpace(existingArgs)
+            ? new List<string>(tokens.Length)
+            : new List<string>(existingArgs.Split(' ', StringSplitOptions.RemoveEmptyEntries));
+
+        foreach (var tok in tokens)
+        {
+            if (string.IsNullOrWhiteSpace(tok)) continue;
+            if (!parts.Any(p => p.Equals(tok, StringComparison.OrdinalIgnoreCase)))
+                parts.Add(tok);
+        }
+
+        return string.Join(' ', parts);
+    }
+
+    private static (string Key, string Value)[] BuildEffectiveLauncherSettings(SilentLaunchPlan plan)
+    {
+        var baseSettings = plan.UseAutoClickSettings && plan.Config.LauncherAutoClickSilentSettings.Length > 0
+            ? plan.Config.LauncherAutoClickSilentSettings
+            : plan.Config.LauncherSilentSettings;
+
+        if (!plan.Config.SupportsGraphicsApiSetting ||
+            plan.GraphicsApi == PerfectWorldGameSettingsStore.GraphicsApiDefault)
+            return baseSettings;
+
+        var list = new List<(string Key, string Value)>(baseSettings.Length + 1);
+        list.AddRange(baseSettings);
+        string dx11Val = plan.GraphicsApi == PerfectWorldGameSettingsStore.GraphicsApiDx11 ? "1" : "0";
+        list.Add(("Dx11", dx11Val));
+        return list.ToArray();
+    }
 
     private static async Task DriveLauncherSilentlyAsync(SilentLaunchPlan plan, long launcherLogStartLength,
         bool autoClickInjected, CancellationToken token)
@@ -539,6 +616,9 @@ public sealed partial class PerfectWorldGameLauncher
                 CancellationToken.None);
 
         Process? game = await WaitForGameAppearOrAbortAsync(plan.GameExePath, plan.LauncherDir, baseNames, token);
+
+        if (game is not null && autoClickActive)
+            plan.AutoClick!.SignalGameStarted();
 
         signalCts.Cancel();
         try { await signalTask; } catch { /* best-effort */ }
@@ -559,7 +639,9 @@ public sealed partial class PerfectWorldGameLauncher
         string[] baseNames, CancellationToken token)
     {
         var start = DateTime.UtcNow;
-        const int intervalMs = 1000;
+        const int fastPollIntervalMs = 100;
+        const int slowPollIntervalMs = 1000;
+        const double fastPollWindowSeconds = 15.0;
         const double abortAfterTreeDeadSeconds = 10;
         const double hardCapSeconds = 15 * 60;
         double treeDeadForSeconds = 0;
@@ -569,11 +651,14 @@ public sealed partial class PerfectWorldGameLauncher
             var game = FindExecutableProcess(gameExePath);
             if (game is not null) return game;
 
+            double elapsedSeconds = (DateTime.UtcNow - start).TotalSeconds;
+            int intervalMs = elapsedSeconds < fastPollWindowSeconds ? fastPollIntervalMs : slowPollIntervalMs;
+
             var treeAlive = baseNames.Length > 0 && IsLauncherTreeAlive(launcherDir, baseNames);
             treeDeadForSeconds = treeAlive ? 0 : treeDeadForSeconds + intervalMs / 1000.0;
 
             if (treeDeadForSeconds >= abortAfterTreeDeadSeconds) return null;
-            if ((DateTime.UtcNow - start).TotalSeconds >= hardCapSeconds) return null;
+            if (elapsedSeconds >= hardCapSeconds) return null;
 
             try { await Task.Delay(intervalMs, token); }
             catch { return null; }
@@ -665,16 +750,55 @@ public sealed partial class PerfectWorldGameLauncher
         var marker = plan.Config.LauncherAutoClickReadyLogMarker;
         if (plan.AutoClick is null || string.IsNullOrEmpty(marker)) return;
 
+        const int pollIntervalMs = 50;
+        const double preReadyRevealTimeoutSeconds = 12.0;
+        const double postClickRevealTimeoutSeconds = 6.0;
+
+        var startUtc = DateTime.UtcNow;
+        bool readySignalled = false;
+        DateTime? readySignalledUtc = null;
+
         while (!token.IsCancellationRequested)
         {
             var text = ReadLauncherLogFrom(plan.LauncherDir, launcherLogStartLength, plan.Config);
-            if (text.Contains(marker, StringComparison.Ordinal))
+
+            if (!readySignalled && text.Contains(marker, StringComparison.Ordinal))
             {
+                readySignalled = true;
+                readySignalledUtc = DateTime.UtcNow;
                 plan.AutoClick.SignalReady();
-                return;
+
+                if (!plan.HideOfficialLauncher)
+                    return;
             }
 
-            try { await Task.Delay(500, token); }
+            if (plan.HideOfficialLauncher && !plan.AutoClick.IsRevealSignalled)
+            {
+                foreach (var revealMarker in AutoRevealLogMarkers)
+                {
+                    if (text.Contains(revealMarker, StringComparison.Ordinal))
+                    {
+                        plan.AutoClick.SignalReveal($"log marker '{revealMarker}'");
+                        return;
+                    }
+                }
+
+                var nowUtc = DateTime.UtcNow;
+                if (!readySignalled && (nowUtc - startUtc).TotalSeconds >= preReadyRevealTimeoutSeconds)
+                {
+                    plan.AutoClick.SignalReveal($"pre-ready timeout ({preReadyRevealTimeoutSeconds:F0}s)");
+                    return;
+                }
+
+                if (readySignalled && readySignalledUtc.HasValue &&
+                    (nowUtc - readySignalledUtc.Value).TotalSeconds >= postClickRevealTimeoutSeconds)
+                {
+                    plan.AutoClick.SignalReveal($"post-click game-appear timeout ({postClickRevealTimeoutSeconds:F0}s)");
+                    return;
+                }
+            }
+
+            try { await Task.Delay(pollIntervalMs, token); }
             catch { return; }
         }
     }

@@ -1,4 +1,7 @@
 using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -10,24 +13,27 @@ using Microsoft.Extensions.Logging;
 namespace Hi3Helper.PerfectWorld.Core.Management;
 
 /// <summary>
-///     Drives the vendor Qt launcher's "开始游戏" (Start Game) button programmatically by injecting the tiny
-///     <c>PwAutoClick.dll</c> helper into the launcher process and signalling it when the launcher is ready.
-///     This is the alternative to the vendor "/autoplay" flag: it lets the launcher run its normal resource /
-///     voice reconciliation first and only then presses the real button (via Qt meta-object invocation),
-///     exactly like a human click.
+///     Drives the vendor Qt launcher's "开始游戏" (Start Game) button programmatically — and optionally cloaks the
+///     official launcher window completely ("Ghost Launcher") — by injecting <c>PwAutoClick.dll</c> into the vendor
+///     launcher process before <c>WinMain</c> executes (<c>CREATE_SUSPENDED</c> + <c>QueueUserAPC(LoadLibraryW)</c>,
+///     with <c>CreateRemoteThread</c> fallback).
 /// </summary>
 /// <remarks>
 ///     <para>
-///         Lifecycle: <see cref="TryCreate"/> extracts the embedded DLL and creates a named ready-event →
-///         <see cref="PopulateEnvironment"/> passes the config to the child through inherited environment
-///         variables → the caller starts the launcher → <see cref="Inject"/> loads the DLL into it →
-///         <see cref="SignalReady"/> is called once the launcher log reports it is parked at the ready state,
-///         which releases the DLL to fire the click → <see cref="Dispose"/> releases the event handle.
+///         Lifecycle: <see cref="TryCreate"/> extracts the embedded DLL and creates four named manual-reset events
+///         (ready, loaded, game-started, reveal) → <see cref="PopulateEnvironment"/> passes the config through
+///         inherited environment variables → <see cref="TryStartSuspendedAndInject"/> starts the launcher suspended,
+///         queues <c>LoadLibraryW</c> on the main thread so hooks install before <c>WinMain</c>, resumes the thread,
+///         and verifies load → <see cref="SignalReady"/> triggers the Qt button slot once the launcher log reaches the
+///         ready marker → <see cref="SignalGameStarted"/> exempts post-launch in-game <c>QGameCoverWnd</c> overlays
+///         once the real game client appears → <see cref="SignalReveal"/> immediately uncloaks and foregrounds the
+///         launcher if a conflict/download/error dialog or timeout occurs → <see cref="Dispose"/> closes all event
+///         handles.
 ///     </para>
 ///     <para>
 ///         Injection requires the host (Collapse) to be elevated, which it already must be to start the
-///         force-elevated vendor launcher at all. If anything here fails the launch still proceeds; the caller
-///         simply falls back to the "/autoplay" path or the user clicks the visible launcher manually.
+///         force-elevated vendor launcher without UAC elevation fallback. If anything here fails the launch still
+///         proceeds cleanly.
 ///     </para>
 /// </remarks>
 internal sealed partial class LauncherAutoClickSession : IDisposable
@@ -36,35 +42,70 @@ internal sealed partial class LauncherAutoClickSession : IDisposable
 
     private readonly string _dllPath;
     private readonly string _eventName;
+    private readonly string _loadedEventName;
+    private readonly string _gameStartedEventName;
+    private readonly string _revealEventName;
     private readonly string _logPath;
     private readonly PerfectWorldGameConfig _config;
 
     private nint _eventHandle;
-    private int _signalled;
+    private nint _loadedEventHandle;
+    private nint _gameStartedEventHandle;
+    private nint _revealEventHandle;
+
+    private int _readySignalled;
+    private int _gameStartedSignalled;
+    private int _revealSignalled;
     private bool _disposed;
 
-    private LauncherAutoClickSession(string dllPath, string eventName, string logPath, nint eventHandle,
+    private LauncherAutoClickSession(
+        string dllPath,
+        string eventName,
+        string loadedEventName,
+        string gameStartedEventName,
+        string revealEventName,
+        string logPath,
+        nint eventHandle,
+        nint loadedEventHandle,
+        nint gameStartedEventHandle,
+        nint revealEventHandle,
+        bool cloakLauncher,
         PerfectWorldGameConfig config)
     {
         _dllPath = dllPath;
         _eventName = eventName;
+        _loadedEventName = loadedEventName;
+        _gameStartedEventName = gameStartedEventName;
+        _revealEventName = revealEventName;
         _logPath = logPath;
         _eventHandle = eventHandle;
+        _loadedEventHandle = loadedEventHandle;
+        _gameStartedEventHandle = gameStartedEventHandle;
+        _revealEventHandle = revealEventHandle;
+        CloakLauncher = cloakLauncher;
         _config = config;
     }
 
     /// <summary>Diagnostic log written by the injected DLL, surfaced so callers can point the user at it.</summary>
     public string DllLogPath => _logPath;
 
+    /// <summary>Whether Ghost/Cloak mode is enabled for this launch session.</summary>
+    public bool CloakLauncher { get; }
+
+    /// <summary>Whether <see cref="SignalReveal"/> has already been triggered.</summary>
+    public bool IsRevealSignalled => Volatile.Read(ref _revealSignalled) != 0;
+
     /// <summary>
-    ///     Prepares an auto-click session: extracts the helper DLL to a per-user temp location and creates the
-    ///     named manual-reset ready-event. Returns <see langword="false"/> (and no session) if the DLL cannot be
-    ///     extracted or the event cannot be created, in which case the caller should fall back to the
-    ///     non-auto-click launch path.
+    ///     Prepares an auto-click / Ghost Launcher session: extracts the helper DLL to a per-user temp location and
+    ///     creates the named manual-reset lifecycle events.
     /// </summary>
-    public static bool TryCreate(PerfectWorldGameConfig config, out LauncherAutoClickSession? session)
+    public static bool TryCreate(PerfectWorldGameConfig config, bool cloakLauncher, out LauncherAutoClickSession? session)
     {
         session = null;
+        nint readyHandle = nint.Zero;
+        nint loadedHandle = nint.Zero;
+        nint gameHandle = nint.Zero;
+        nint revealHandle = nint.Zero;
         try
         {
             var baseDir = Path.Combine(Path.GetTempPath(), "CollapsePwPlugin");
@@ -74,44 +115,254 @@ internal sealed partial class LauncherAutoClickSession : IDisposable
             if (dllPath is null) return false;
 
             var logPath = Path.Combine(baseDir, "PwAutoClick.log");
-            var eventName = $"Local\\PwAutoClick_{Guid.NewGuid():N}";
+            var token = Guid.NewGuid().ToString("N");
+            var eventName = $"Local\\PwAutoClick_{token}";
+            var loadedEventName = $"Local\\PwAutoClickLoaded_{token}";
+            var gameEventName = $"Local\\PwAutoClickGame_{token}";
+            var revealEventName = $"Local\\PwAutoClickReveal_{token}";
 
-            var handle = NativeMethods.CreateEventW(nint.Zero, manualReset: true, initialState: false, eventName);
-            if (handle == nint.Zero)
+            readyHandle = NativeMethods.CreateEventW(nint.Zero, manualReset: true, initialState: false, eventName);
+            loadedHandle = NativeMethods.CreateEventW(nint.Zero, manualReset: true, initialState: false, loadedEventName);
+            gameHandle = NativeMethods.CreateEventW(nint.Zero, manualReset: true, initialState: false, gameEventName);
+            revealHandle = NativeMethods.CreateEventW(nint.Zero, manualReset: true, initialState: false, revealEventName);
+
+            if (readyHandle == nint.Zero || loadedHandle == nint.Zero ||
+                gameHandle == nint.Zero || revealHandle == nint.Zero)
             {
-                SharedStatic.InstanceLogger.LogWarning(
-                    "[PWAutoClick] CreateEvent failed (err {Err}); auto-click disabled for this launch.",
+                SharedStatic.InstanceLogger?.LogWarning(
+                    "[PWAutoClick] CreateEventW failed (err {Err}); auto-click disabled for this launch.",
                     Marshal.GetLastPInvokeError());
+                CloseIfNonZero(readyHandle);
+                CloseIfNonZero(loadedHandle);
+                CloseIfNonZero(gameHandle);
+                CloseIfNonZero(revealHandle);
                 return false;
             }
 
-            session = new LauncherAutoClickSession(dllPath, eventName, logPath, handle, config);
+            session = new LauncherAutoClickSession(
+                dllPath,
+                eventName,
+                loadedEventName,
+                gameEventName,
+                revealEventName,
+                logPath,
+                readyHandle,
+                loadedHandle,
+                gameHandle,
+                revealHandle,
+                cloakLauncher,
+                config);
             return true;
         }
         catch (Exception e)
         {
-            SharedStatic.InstanceLogger.LogWarning(e, "[PWAutoClick] Could not prepare auto-click session.");
+            CloseIfNonZero(readyHandle);
+            CloseIfNonZero(loadedHandle);
+            CloseIfNonZero(gameHandle);
+            CloseIfNonZero(revealHandle);
+            SharedStatic.InstanceLogger?.LogWarning(e, "[PWAutoClick] Could not prepare auto-click session.");
             return false;
         }
     }
 
     /// <summary>
-    ///     Passes the auto-click configuration (context-object name, method, ready-event and log path) to the
-    ///     launcher-to-be through environment variables it will inherit. Must be called on the
-    ///     <see cref="System.Diagnostics.ProcessStartInfo.Environment"/> of the not-yet-started launcher process.
+    ///     Passes the auto-click and Ghost Launcher configuration to the child process through inherited environment
+    ///     variables. Must be called on <see cref="ProcessStartInfo.Environment"/> before launching.
     /// </summary>
-    public void PopulateEnvironment(System.Collections.Generic.IDictionary<string, string?> environment)
+    public void PopulateEnvironment(IDictionary<string, string?> environment)
     {
         environment["PWAC_OBJ"] = _config.LauncherAutoClickContextObjectName;
         environment["PWAC_METHOD"] = _config.LauncherAutoClickMethodName;
         environment["PWAC_EVENT"] = _eventName;
+        environment["PWAC_LOADED_EVENT"] = _loadedEventName;
+        environment["PWAC_GAME_STARTED_EVENT"] = _gameStartedEventName;
+        environment["PWAC_REVEAL_EVENT"] = _revealEventName;
+        environment["PWAC_CLOAK"] = CloakLauncher ? "1" : "0";
         environment["PWAC_LOG"] = _logPath;
     }
 
     /// <summary>
-    ///     Loads <c>PwAutoClick.dll</c> into the running launcher via the classic
-    ///     <c>CreateRemoteThread(LoadLibraryW)</c> technique. Returns whether the remote load thread ran to
-    ///     completion. Any failure is logged and swallowed so it never breaks the launch.
+    ///     Creates the launcher process suspended (<c>CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT</c>), queues
+    ///     <c>LoadLibraryW(_dllPath)</c> via <c>QueueUserAPC</c> on the initial thread so hooks install synchronously
+    ///     in <c>NtTestAlert()</c> before <c>WinMain</c> runs, resumes the thread, and confirms DLL load (falling back
+    ///     to <c>CreateRemoteThread</c> if the APC does not signal within 1500 ms).
+    /// </summary>
+    /// <returns>
+    ///     <see langword="true"/> if the child process was successfully created and resumed (even if DLL injection
+    ///     failed, in which case <paramref name="injected"/> is <see langword="false"/>); <see langword="false"/> if
+    ///     <c>CreateProcessW</c> itself failed and no process was created.
+    /// </returns>
+    public unsafe bool TryStartSuspendedAndInject(
+        ProcessStartInfo startInfo,
+        [NotNullWhen(true)] out Process? process,
+        out bool injected)
+    {
+        process = null;
+        injected = false;
+        if (_disposed) return false;
+
+        string exePath = startInfo.FileName;
+        if (string.IsNullOrWhiteSpace(exePath)) return false;
+
+        string fullCmdLine = string.IsNullOrWhiteSpace(startInfo.Arguments)
+            ? $"\"{exePath}\""
+            : $"\"{exePath}\" {startInfo.Arguments}";
+        char[] cmdLineChars = (fullCmdLine + '\0').ToCharArray();
+
+        char[] envBlockChars = BuildUnicodeEnvironmentBlock(startInfo.Environment);
+        string? workingDir = string.IsNullOrWhiteSpace(startInfo.WorkingDirectory)
+            ? null
+            : startInfo.WorkingDirectory;
+
+        var si = new NativeMethods.STARTUPINFOW
+        {
+            cb = (uint)Marshal.SizeOf<NativeMethods.STARTUPINFOW>()
+        };
+        NativeMethods.PROCESS_INFORMATION pi;
+
+        bool created;
+        int createErr = 0;
+        fixed (char* cmdPtr = cmdLineChars)
+        fixed (char* envPtr = envBlockChars)
+        {
+            created = NativeMethods.CreateProcessW(
+                exePath,
+                cmdPtr,
+                nint.Zero,
+                nint.Zero,
+                inheritHandles: false,
+                NativeMethods.CREATE_SUSPENDED | NativeMethods.CREATE_UNICODE_ENVIRONMENT,
+                envPtr,
+                workingDir,
+                ref si,
+                out pi);
+            if (!created)
+                createErr = Marshal.GetLastPInvokeError();
+        }
+
+        if (!created)
+        {
+            SharedStatic.InstanceLogger?.LogWarning(
+                "[PWAutoClick] CreateProcessW(CREATE_SUSPENDED) failed for '{Exe}' (err {Err}).",
+                exePath, createErr);
+            return false;
+        }
+
+        bool resumed = false;
+        bool apcQueued = false;
+        uint pid = pi.dwProcessId;
+        try
+        {
+            var kernel32 = NativeMethods.GetModuleHandleW("kernel32.dll");
+            var loadLibrary = kernel32 == nint.Zero
+                ? nint.Zero
+                : NativeMethods.GetProcAddress(kernel32, "LoadLibraryW");
+
+            if (loadLibrary != nint.Zero)
+            {
+                var pathBytes = Encoding.Unicode.GetBytes(_dllPath + '\0');
+                var remoteMem = NativeMethods.VirtualAllocEx(
+                    pi.hProcess, nint.Zero, (nuint)pathBytes.Length,
+                    NativeMethods.MEM_COMMIT | NativeMethods.MEM_RESERVE,
+                    NativeMethods.PAGE_READWRITE);
+
+                if (remoteMem != nint.Zero)
+                {
+                    if (NativeMethods.WriteProcessMemory(pi.hProcess, remoteMem, pathBytes, (nuint)pathBytes.Length, out _))
+                    {
+                        uint qrc = NativeMethods.QueueUserAPC(loadLibrary, pi.hThread, (nuint)remoteMem);
+                        if (qrc != 0)
+                        {
+                            apcQueued = true;
+                        }
+                        else
+                        {
+                            SharedStatic.InstanceLogger?.LogWarning(
+                                "[PWAutoClick] QueueUserAPC failed for pid {Pid} (err {Err}); will fall back to CreateRemoteThread.",
+                                pid, Marshal.GetLastPInvokeError());
+                            NativeMethods.VirtualFreeEx(pi.hProcess, remoteMem, nuint.Zero, NativeMethods.MEM_RELEASE);
+                        }
+                    }
+                    else
+                    {
+                        SharedStatic.InstanceLogger?.LogWarning(
+                            "[PWAutoClick] WriteProcessMemory failed for pid {Pid} (err {Err}).",
+                            pid, Marshal.GetLastPInvokeError());
+                        NativeMethods.VirtualFreeEx(pi.hProcess, remoteMem, nuint.Zero, NativeMethods.MEM_RELEASE);
+                    }
+                }
+                else
+                {
+                    SharedStatic.InstanceLogger?.LogWarning(
+                        "[PWAutoClick] VirtualAllocEx failed for pid {Pid} (err {Err}).",
+                        pid, Marshal.GetLastPInvokeError());
+                }
+            }
+
+            NativeMethods.ResumeThread(pi.hThread);
+            resumed = true;
+
+            if (apcQueued && _loadedEventHandle != nint.Zero)
+            {
+                uint wr = NativeMethods.WaitForSingleObject(_loadedEventHandle, 1500);
+                if (wr == NativeMethods.WAIT_OBJECT_0)
+                {
+                    injected = true;
+                    SharedStatic.InstanceLogger?.LogInformation(
+                        "[PWAutoClick] Pre-main APC injection confirmed for pid {Pid} (cloak={Cloak}). Log: {Log}",
+                        pid, CloakLauncher, _logPath);
+                }
+                else
+                {
+                    SharedStatic.InstanceLogger?.LogWarning(
+                        "[PWAutoClick] Pre-main APC loaded-event wait returned {Wait} for pid {Pid}; falling back to CreateRemoteThread.",
+                        wr, pid);
+                }
+            }
+
+            if (!injected)
+            {
+                injected = Inject((int)pid);
+            }
+
+            try
+            {
+                process = Process.GetProcessById((int)pid);
+            }
+            catch (ArgumentException)
+            {
+                // Process already exited instantaneously; still report failure to wrap so caller can handle cleanly.
+                SharedStatic.InstanceLogger?.LogWarning(
+                    "[PWAutoClick] Process pid {Pid} exited immediately after resume.", pid);
+                return false;
+            }
+
+            return true;
+        }
+        catch (Exception ex)
+        {
+            SharedStatic.InstanceLogger?.LogWarning(ex,
+                "[PWAutoClick] Exception while driving suspended launcher pid {Pid}.", pid);
+            if (process is null)
+            {
+                try { process = Process.GetProcessById((int)pid); }
+                catch { /* exited */ }
+            }
+            return process is not null;
+        }
+        finally
+        {
+            // SAFETY INVARIANT: never leave the vendor launcher stranded suspended in the background.
+            if (!resumed && pi.hThread != nint.Zero)
+                NativeMethods.ResumeThread(pi.hThread);
+            CloseIfNonZero(pi.hThread);
+            CloseIfNonZero(pi.hProcess);
+        }
+    }
+
+    /// <summary>
+    ///     Loads <c>PwAutoClick.dll</c> into an already-running launcher via <c>CreateRemoteThread(LoadLibraryW)</c>.
+    ///     Used as a fallback if <see cref="TryStartSuspendedAndInject"/> did not confirm APC load.
     /// </summary>
     public bool Inject(int processId)
     {
@@ -126,7 +377,7 @@ internal sealed partial class LauncherAutoClickSession : IDisposable
             hProc = NativeMethods.OpenProcess(NativeMethods.ProcessInjectAccess, false, (uint)processId);
             if (hProc == nint.Zero)
             {
-                SharedStatic.InstanceLogger.LogWarning(
+                SharedStatic.InstanceLogger?.LogWarning(
                     "[PWAutoClick] OpenProcess({Pid}) failed (err {Err}).", processId, Marshal.GetLastPInvokeError());
                 return false;
             }
@@ -135,7 +386,7 @@ internal sealed partial class LauncherAutoClickSession : IDisposable
             var loadLibrary = kernel32 == nint.Zero ? nint.Zero : NativeMethods.GetProcAddress(kernel32, "LoadLibraryW");
             if (loadLibrary == nint.Zero)
             {
-                SharedStatic.InstanceLogger.LogWarning("[PWAutoClick] Could not resolve LoadLibraryW.");
+                SharedStatic.InstanceLogger?.LogWarning("[PWAutoClick] Could not resolve LoadLibraryW.");
                 return false;
             }
 
@@ -144,14 +395,14 @@ internal sealed partial class LauncherAutoClickSession : IDisposable
                 NativeMethods.MEM_COMMIT | NativeMethods.MEM_RESERVE, NativeMethods.PAGE_READWRITE);
             if (remoteMem == nint.Zero)
             {
-                SharedStatic.InstanceLogger.LogWarning(
+                SharedStatic.InstanceLogger?.LogWarning(
                     "[PWAutoClick] VirtualAllocEx failed (err {Err}).", Marshal.GetLastPInvokeError());
                 return false;
             }
 
             if (!NativeMethods.WriteProcessMemory(hProc, remoteMem, pathBytes, (nuint)pathBytes.Length, out _))
             {
-                SharedStatic.InstanceLogger.LogWarning(
+                SharedStatic.InstanceLogger?.LogWarning(
                     "[PWAutoClick] WriteProcessMemory failed (err {Err}).", Marshal.GetLastPInvokeError());
                 return false;
             }
@@ -159,7 +410,7 @@ internal sealed partial class LauncherAutoClickSession : IDisposable
             hThread = NativeMethods.CreateRemoteThread(hProc, nint.Zero, nuint.Zero, loadLibrary, remoteMem, 0, out _);
             if (hThread == nint.Zero)
             {
-                SharedStatic.InstanceLogger.LogWarning(
+                SharedStatic.InstanceLogger?.LogWarning(
                     "[PWAutoClick] CreateRemoteThread failed (err {Err}).", Marshal.GetLastPInvokeError());
                 return false;
             }
@@ -168,51 +419,76 @@ internal sealed partial class LauncherAutoClickSession : IDisposable
             uint exitCode = 0;
             if (wait == NativeMethods.WAIT_OBJECT_0)
             {
-                // The remote LoadLibraryW thread has returned, so it is finished reading the path buffer.
                 NativeMethods.GetExitCodeThread(hThread, out exitCode);
                 remoteThreadDone = true;
             }
 
-            SharedStatic.InstanceLogger.LogInformation(
-                "[PWAutoClick] Injected {Dll} into launcher pid {Pid} (wait={Wait}, LoadLibrary handle low32={Code:X8}). Log: {Log}",
+            SharedStatic.InstanceLogger?.LogInformation(
+                "[PWAutoClick] Injected {Dll} into launcher pid {Pid} via CreateRemoteThread (wait={Wait}, handle low32={Code:X8}). Log: {Log}",
                 Path.GetFileName(_dllPath), processId, wait, exitCode, _logPath);
 
-            // exitCode is the low 32 bits of the HMODULE; zero means LoadLibraryW failed inside the target.
             return wait == NativeMethods.WAIT_OBJECT_0 && exitCode != 0;
         }
         catch (Exception e)
         {
-            SharedStatic.InstanceLogger.LogWarning(e, "[PWAutoClick] Injection threw; auto-click unavailable.");
+            SharedStatic.InstanceLogger?.LogWarning(e, "[PWAutoClick] Injection threw; auto-click unavailable.");
             return false;
         }
         finally
         {
-            // Release the remote path buffer only when it is certain the LoadLibraryW thread is no longer
-            // reading it: either no thread was created, or the thread has finished (WAIT_OBJECT_0). On a wait
-            // timeout the thread may still be running, so we intentionally leak the small page rather than risk
-            // the target reading freed memory (use-after-free -> possible launcher crash).
             var remoteBufferStillInUse = hThread != nint.Zero && !remoteThreadDone;
             if (remoteMem != nint.Zero && hProc != nint.Zero && !remoteBufferStillInUse)
                 NativeMethods.VirtualFreeEx(hProc, remoteMem, nuint.Zero, NativeMethods.MEM_RELEASE);
-            if (hThread != nint.Zero) NativeMethods.CloseHandle(hThread);
-            if (hProc != nint.Zero) NativeMethods.CloseHandle(hProc);
+            CloseIfNonZero(hThread);
+            CloseIfNonZero(hProc);
         }
     }
 
-    /// <summary>
-    ///     Releases the injected DLL to press the button. Idempotent — only the first call signals the event.
-    ///     Safe to call from any thread.
-    /// </summary>
+    /// <summary>Releases the injected DLL to press the Play button. Idempotent and thread-safe.</summary>
     public void SignalReady()
     {
         if (_disposed) return;
-        if (Interlocked.Exchange(ref _signalled, 1) != 0) return;
+        if (Interlocked.Exchange(ref _readySignalled, 1) != 0) return;
 
         if (_eventHandle != nint.Zero && NativeMethods.SetEvent(_eventHandle))
-            SharedStatic.InstanceLogger.LogInformation("[PWAutoClick] Signalled launcher-ready; firing button click.");
+            SharedStatic.InstanceLogger?.LogInformation("[PWAutoClick] Signalled launcher-ready; firing button click.");
         else
-            SharedStatic.InstanceLogger.LogWarning(
-                "[PWAutoClick] SetEvent failed (err {Err}).", Marshal.GetLastPInvokeError());
+            SharedStatic.InstanceLogger?.LogWarning(
+                "[PWAutoClick] SetEvent(ready) failed (err {Err}).", Marshal.GetLastPInvokeError());
+    }
+
+    /// <summary>
+    ///     Signals that the real game client process has appeared so newly shown <c>QGameCoverWnd</c> in-game overlays
+    ///     remain uncloaked while the storefront launcher <c>MainWindow</c> stays hidden. Idempotent and thread-safe.
+    /// </summary>
+    public void SignalGameStarted()
+    {
+        if (_disposed) return;
+        if (Interlocked.Exchange(ref _gameStartedSignalled, 1) != 0) return;
+
+        if (_gameStartedEventHandle != nint.Zero && NativeMethods.SetEvent(_gameStartedEventHandle))
+            SharedStatic.InstanceLogger?.LogInformation("[PWAutoClick] Signalled game-started; post-launch overlays uncloaked.");
+        else
+            SharedStatic.InstanceLogger?.LogWarning(
+                "[PWAutoClick] SetEvent(game-started) failed (err {Err}).", Marshal.GetLastPInvokeError());
+    }
+
+    /// <summary>
+    ///     Immediately uncloaks and foregrounds the official launcher window (used when a conflict/download/error
+    ///     dialog or watchdog timeout needs user attention). Idempotent and thread-safe.
+    /// </summary>
+    public void SignalReveal(string reason)
+    {
+        if (_disposed) return;
+        if (Interlocked.Exchange(ref _revealSignalled, 1) != 0) return;
+
+        if (_revealEventHandle != nint.Zero && NativeMethods.SetEvent(_revealEventHandle))
+            SharedStatic.InstanceLogger?.LogWarning(
+                "[PWAutoClick] Auto-revealing cloaked launcher window (reason: {Reason}).", reason);
+        else
+            SharedStatic.InstanceLogger?.LogWarning(
+                "[PWAutoClick] SetEvent(reveal) failed for reason '{Reason}' (err {Err}).",
+                reason, Marshal.GetLastPInvokeError());
     }
 
     public void Dispose()
@@ -220,14 +496,51 @@ internal sealed partial class LauncherAutoClickSession : IDisposable
         if (_disposed) return;
         _disposed = true;
 
-        var handle = Interlocked.Exchange(ref _eventHandle, nint.Zero);
-        if (handle != nint.Zero) NativeMethods.CloseHandle(handle);
+        CloseIfNonZero(Interlocked.Exchange(ref _eventHandle, nint.Zero));
+        CloseIfNonZero(Interlocked.Exchange(ref _loadedEventHandle, nint.Zero));
+        CloseIfNonZero(Interlocked.Exchange(ref _gameStartedEventHandle, nint.Zero));
+        CloseIfNonZero(Interlocked.Exchange(ref _revealEventHandle, nint.Zero));
+    }
+
+    private static void CloseIfNonZero(nint handle)
+    {
+        if (handle != nint.Zero)
+            NativeMethods.CloseHandle(handle);
+    }
+
+    /// <summary>
+    ///     Builds a Win32 Unicode environment block (<c>Key=Value\0...KeyN=ValueN\0\0</c>), sorted case-insensitively
+    ///     as required by <c>CreateProcessW(..., CREATE_UNICODE_ENVIRONMENT, ...)</c>.
+    /// </summary>
+    private static char[] BuildUnicodeEnvironmentBlock(IDictionary<string, string?> environment)
+    {
+        var entries = new List<KeyValuePair<string, string>>(environment.Count);
+        foreach (var kv in environment)
+        {
+            if (string.IsNullOrEmpty(kv.Key) || kv.Value is null) continue;
+            entries.Add(new KeyValuePair<string, string>(kv.Key, kv.Value));
+        }
+
+        entries.Sort(static (a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Key, b.Key));
+
+        var sb = new StringBuilder(entries.Count * 64 + 2);
+        foreach (var kv in entries)
+        {
+            sb.Append(kv.Key);
+            sb.Append('=');
+            sb.Append(kv.Value);
+            sb.Append('\0');
+        }
+
+        if (sb.Length == 0)
+            sb.Append('\0');
+        sb.Append('\0');
+        return sb.ToString().ToCharArray();
     }
 
     /// <summary>
     ///     Writes the embedded helper DLL to <paramref name="baseDir"/> under a content-hashed name so distinct
-    ///     builds never collide and a copy already loaded by a previous launch is never overwritten. Reuses an
-    ///     existing identical file. Returns the full path, or <see langword="null"/> if the resource is missing.
+    ///     builds never collide and a copy already loaded by a previous launch is never overwritten.
     /// </summary>
     private static string? ExtractDll(string baseDir)
     {
@@ -235,7 +548,7 @@ internal sealed partial class LauncherAutoClickSession : IDisposable
         using var resource = assembly.GetManifestResourceStream(ResourceName);
         if (resource is null)
         {
-            SharedStatic.InstanceLogger.LogWarning(
+            SharedStatic.InstanceLogger?.LogWarning(
                 "[PWAutoClick] Embedded resource '{Res}' not found; auto-click unavailable (native DLL not built?).",
                 ResourceName);
             return null;
@@ -258,8 +571,6 @@ internal sealed partial class LauncherAutoClickSession : IDisposable
             }
             catch (IOException)
             {
-                // Another launch extracted the same content first (or the target is loaded): the existing file is
-                // byte-identical by construction, so just use it and drop our temp copy.
                 try { File.Delete(tmp); } catch { /* best-effort */ }
                 if (!File.Exists(dllPath)) throw;
             }
@@ -276,8 +587,63 @@ internal sealed partial class LauncherAutoClickSession : IDisposable
         internal const uint PAGE_READWRITE = 0x04;
         internal const uint WAIT_OBJECT_0 = 0x0;
 
+        internal const uint CREATE_SUSPENDED = 0x00000004;
+        internal const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
+
         // PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ
         internal const uint ProcessInjectAccess = 0x0002 | 0x0400 | 0x0008 | 0x0020 | 0x0010;
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct STARTUPINFOW
+        {
+            public uint cb;
+            public nint lpReserved;
+            public nint lpDesktop;
+            public nint lpTitle;
+            public uint dwX;
+            public uint dwY;
+            public uint dwXSize;
+            public uint dwYSize;
+            public uint dwXCountChars;
+            public uint dwYCountChars;
+            public uint dwFillAttribute;
+            public uint dwFlags;
+            public ushort wShowWindow;
+            public ushort cbReserved2;
+            public nint lpReserved2;
+            public nint hStdInput;
+            public nint hStdOutput;
+            public nint hStdError;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct PROCESS_INFORMATION
+        {
+            public nint hProcess;
+            public nint hThread;
+            public uint dwProcessId;
+            public uint dwThreadId;
+        }
+
+        [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static unsafe partial bool CreateProcessW(
+            string? applicationName,
+            char* commandLine,
+            nint processAttributes,
+            nint threadAttributes,
+            [MarshalAs(UnmanagedType.Bool)] bool inheritHandles,
+            uint creationFlags,
+            void* environment,
+            string? currentDirectory,
+            ref STARTUPINFOW startupInfo,
+            out PROCESS_INFORMATION processInformation);
+
+        [LibraryImport("kernel32.dll", SetLastError = true)]
+        internal static partial uint QueueUserAPC(nint pfnAPC, nint hThread, nuint dwData);
+
+        [LibraryImport("kernel32.dll", SetLastError = true)]
+        internal static partial uint ResumeThread(nint hThread);
 
         [LibraryImport("kernel32.dll", SetLastError = true)]
         internal static partial nint OpenProcess(uint desiredAccess, [MarshalAs(UnmanagedType.Bool)] bool inheritHandle,
@@ -314,8 +680,6 @@ internal sealed partial class LauncherAutoClickSession : IDisposable
         [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
         internal static partial nint GetModuleHandleW(string moduleName);
 
-        // GetProcAddress takes an ANSI symbol name; UTF-8 marshalling is byte-identical for the ASCII export names
-        // we resolve (e.g. "LoadLibraryW").
         [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
         internal static partial nint GetProcAddress(nint module, string procName);
 

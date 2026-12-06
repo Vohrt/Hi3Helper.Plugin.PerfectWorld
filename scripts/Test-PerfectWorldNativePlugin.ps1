@@ -295,6 +295,7 @@ public static class PerfectWorldAbiProbe
             string settingsJson = ReadSettingsJson(presetPtr, getSettingsFn);
             lastSettingsJsonLen = settingsJson.Length;
             if (!settingsJson.Contains("launch.mode") ||
+                !settingsJson.Contains("launch.hide_official_launcher") ||
                 !settingsJson.Contains("media.overlay_canvas_width") ||
                 !settingsJson.Contains("media.logo.opacity"))
                 throw new InvalidOperationException("Settings page JSON[" + i + "] missing required core keys.");

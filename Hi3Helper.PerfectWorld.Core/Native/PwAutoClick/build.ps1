@@ -37,7 +37,7 @@ New-Item -ItemType Directory -Force -Path $objDir | Out-Null
 # vcvars must set env vars and cl/link must run in the SAME cmd.exe process.
 $cl = "cl /nologo /std:c++17 /utf-8 /O2 /MT /GS /guard:cf /DNDEBUG /D_UNICODE /DUNICODE /LD " +
       "`"$src`" /Fo:`"$objDir\\`" /Fe:`"$out`" /link /DLL /OPT:REF /OPT:ICF " +
-      "kernel32.lib user32.lib advapi32.lib"
+      "kernel32.lib user32.lib advapi32.lib dwmapi.lib shell32.lib"
 $cmd = "call `"$vcvars`" >nul && $cl"
 
 & $env:ComSpec /c $cmd
