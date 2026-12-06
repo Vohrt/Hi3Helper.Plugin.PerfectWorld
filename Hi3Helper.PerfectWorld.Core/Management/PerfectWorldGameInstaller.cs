@@ -34,7 +34,7 @@ public partial class PerfectWorldGameInstaller : GameInstallerBase
     private const string TempIdentitySuffix = ".identity";
 
     private readonly HttpClient _downloadHttpClient;
-    private long _lastPerFileReportTick;
+    private readonly PerfectWorldPerFileProgressTracker _perFileTracker = new();
 
     public PerfectWorldGameInstaller(IGameManager? gameManager) : base(gameManager)
     {
@@ -297,6 +297,7 @@ public partial class PerfectWorldGameInstaller : GameInstallerBase
     {
         const int maxRetries = 3;
         StrongBox<long> reported = reportedState ?? new StrongBox<long>(0);
+        using PerfectWorldPerFileProgressTracker.TransferScope perFile = _perFileTracker.Begin(expectedSize);
 
         for (int attempt = 1; attempt <= maxRetries; attempt++)
         {
@@ -322,8 +323,12 @@ public partial class PerfectWorldGameInstaller : GameInstallerBase
                     reported.Value += diff;
                 }
 
-                ReportPerFileProgress(existingLength, expectedSize, force: existingLength == expectedSize);
-                if (existingLength == expectedSize) return;
+                perFile.Update(existingLength, force: true);
+                if (existingLength == expectedSize)
+                {
+                    perFile.MarkCompleted();
+                    return;
+                }
 
                 using var request = new HttpRequestMessage(HttpMethod.Get, url);
                 if (existingLength > 0)
@@ -346,6 +351,7 @@ public partial class PerfectWorldGameInstaller : GameInstallerBase
                             onProgress(-reported.Value);
                             reported.Value = 0;
                         }
+                        perFile.Update(0, force: true);
                         throw new IOException("Server returned 416 Range Not Satisfiable; restarting from byte 0.");
                     }
                     else
@@ -359,6 +365,7 @@ public partial class PerfectWorldGameInstaller : GameInstallerBase
                             reported.Value = 0;
                         }
                         existingLength = 0;
+                        perFile.Update(0, force: true);
                     }
                 }
                 else
@@ -383,7 +390,7 @@ public partial class PerfectWorldGameInstaller : GameInstallerBase
                         written += read;
                         onProgress(read);
                         reported.Value += read;
-                        ReportPerFileProgress(written, expectedSize, force: written == expectedSize);
+                        perFile.Update(written);
                         await SpeedLimiterService.AddBytesOrWaitAsync(speedLimiterContext, read, token)
                             .ConfigureAwait(false);
                     }
@@ -399,7 +406,7 @@ public partial class PerfectWorldGameInstaller : GameInstallerBase
                 if (fs.Length != expectedSize)
                     throw new IOException($"Size mismatch. Expected {expectedSize}, got {fs.Length}.");
 
-                ReportPerFileProgress(expectedSize, expectedSize, force: true);
+                perFile.MarkCompleted();
                 return;
             }
             catch (Exception ex) when (attempt < maxRetries && !(ex is OperationCanceledException && token.IsCancellationRequested))
@@ -418,6 +425,7 @@ public partial class PerfectWorldGameInstaller : GameInstallerBase
     {
         const int maxRetries = 3;
         StrongBox<long> reported = reportedState ?? new StrongBox<long>(0);
+        using PerfectWorldPerFileProgressTracker.TransferScope perFile = _perFileTracker.Begin(rangeLength);
 
         for (int attempt = 1; attempt <= maxRetries; attempt++)
         {
@@ -443,7 +451,12 @@ public partial class PerfectWorldGameInstaller : GameInstallerBase
                     reported.Value += diff;
                 }
 
-                if (existingLength == rangeLength) return;
+                perFile.Update(existingLength, force: true);
+                if (existingLength == rangeLength)
+                {
+                    perFile.MarkCompleted();
+                    return;
+                }
 
                 long actualStart = rangeStart + existingLength;
                 long actualEnd = rangeStart + rangeLength - 1;
@@ -473,7 +486,7 @@ public partial class PerfectWorldGameInstaller : GameInstallerBase
                         written += read;
                         onProgress(read);
                         reported.Value += read;
-                        ReportPerFileProgress(written, rangeLength, force: written == rangeLength);
+                        perFile.Update(written);
                         await SpeedLimiterService.AddBytesOrWaitAsync(speedLimiterContext, read, token)
                             .ConfigureAwait(false);
                     }
@@ -488,6 +501,7 @@ public partial class PerfectWorldGameInstaller : GameInstallerBase
                 if (fs.Length != rangeLength)
                     throw new IOException($"Range size mismatch. Expected {rangeLength}, got {fs.Length}.");
 
+                perFile.MarkCompleted();
                 return;
             }
             catch (Exception ex) when (attempt < maxRetries && !(ex is OperationCanceledException && token.IsCancellationRequested))
@@ -574,25 +588,6 @@ public partial class PerfectWorldGameInstaller : GameInstallerBase
     {
         ForceDeleteFile(tempPath);
         ForceDeleteFile(tempPath + TempIdentitySuffix);
-    }
-
-    internal void ReportPerFileProgress(long doneBytes, long totalBytes, bool force = false)
-    {
-        if (totalBytes <= 0) return;
-
-        long now = Environment.TickCount64;
-        long previous = Volatile.Read(ref _lastPerFileReportTick);
-        if (!force && now - previous < 100) return;
-        Volatile.Write(ref _lastPerFileReportTick, now);
-
-        try
-        {
-            SharedStaticV1Ext.InvokePerFileProgress(Math.Clamp(doneBytes, 0, totalBytes), totalBytes);
-        }
-        catch
-        {
-            // Host might not have registered a per-file progress callback (e.g. older builds or unit harnesses).
-        }
     }
 
     internal static bool IsHexMd5(string? value)

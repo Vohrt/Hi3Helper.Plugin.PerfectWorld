@@ -465,6 +465,8 @@ public partial class PerfectWorldGameInstaller
     private void BeginVerifyPhase(int verifyTotalCount, InstallProgressDelegate? progressDelegate,
         InstallProgressStateDelegate? progressStateDelegate)
     {
+        _perFileTracker.Reset();
+
         lock (_reportLock)
         {
             _progress = new InstallProgress
