@@ -2,40 +2,47 @@
 
 # Hi3Helper.Plugin.PerfectWorld
 
-Third-party [Collapse Launcher](https://github.com/CollapseLauncher/Collapse) plugins for games distributed via **Perfect World's `pw_sdk` / PatcherSDK**.
+Third-party [Collapse Launcher](https://github.com/CollapseLauncher/Collapse) plugins for **Perfect World `pw_sdk` / PatcherSDK** games.
 
 **Neverness To Everness** *(Mainland China · Bilibili · Global · TW/HK/MO)* &nbsp;·&nbsp; **Persona 5: The Phantom X** *(Mainland China)*
 
-English &nbsp;|&nbsp; [简体中文](README.zh-CN.md) &nbsp;·&nbsp; [Download Releases](https://github.com/Vohrt/Hi3Helper.Plugin.PerfectWorld/releases) &nbsp;·&nbsp; [Actions](https://github.com/Vohrt/Hi3Helper.Plugin.PerfectWorld/actions/workflows/release.yml) &nbsp;·&nbsp; [Issues](https://github.com/Vohrt/Hi3Helper.Plugin.PerfectWorld/issues)
+English &nbsp;|&nbsp; [简体中文](README.zh-CN.md) &nbsp;·&nbsp; [Releases](https://github.com/Vohrt/Hi3Helper.Plugin.PerfectWorld/releases) &nbsp;·&nbsp; [CI / Actions](https://github.com/Vohrt/Hi3Helper.Plugin.PerfectWorld/actions/workflows/release.yml) &nbsp;·&nbsp; [Issues](https://github.com/Vohrt/Hi3Helper.Plugin.PerfectWorld/issues)
 
 </div>
 
 > [!IMPORTANT]
-> This is an unofficial community-maintained plugin collection, not affiliated with Collapse Launcher, Perfect World, Hotta Studio, Iwplay, or ATLUS. Please report plugin issues in this repository.
+> Unofficial community-maintained plugin collection, not affiliated with Collapse Launcher, Perfect World, Hotta Studio, Iwplay, or ATLUS. Please report plugin issues in this repository.
+
+---
+
+## Why This Plugin?
+
+Most third-party launchers for Perfect World titles force an awkward trade-off: either pop up the heavy official storefront launcher every time you hit Play, or reverse-engineer proprietary login protocols that break on updates and risk account flags. **Hi3Helper.Plugin.PerfectWorld gives you seamless launch UX *and* 100% official authentication:**
+
+* **Zero-Flash Seamless Launch (Ghost Launcher) + Zero Account Risk**
+  * Launches the official Qt launcher completely cloaked before its first window frame (`CREATE_SUSPENDED` + `DWMWA_CLOAK` + `/mute /disableVideo`) — **no popup flash, no taskbar/Alt+Tab/tray flicker, no focus steal, no background video GPU/audio load**.
+  * Authentication, QR/SMS/2FA, Bilibili/Global/Iwplay SDKs, and anti-cheat stay **100% official** (never touches the game executable or reverse-engineers login protocols). In-game `QGameCoverWnd` login & payment overlays work natively, and a built-in **auto-reveal safety net** immediately surfaces the window if an RTSS/Afterburner conflict, update, or error needs your attention.
+* **One Shared `pw_sdk` Core — Multi-Game & Multi-Region**
+  * Supports **Neverness To Everness** across all 4 Collapse-native region presets (`Mainland China`, `Bilibili`, `Global`, `TW/HK/MO` — each with independent folders, settings, media, and news) alongside **Persona 5: The Phantom X** (`Mainland China`).
+* **Fast, Safe Downloads & Multi-Hop Delta Patching**
+  * Shortest-cost Dijkstra multi-hop `HDIFF13` delta updates powered by upstream `SharpHPatchZ` v3 (**no 2 GiB file size cap**), automatic live branch migration, pre-download caching & release-day reuse, MD5 verification, resumable `.tmp.identity` HTTP 206 downloads, smooth single-focus progress reporting, and synchronized official `PatcherSDK` state (encrypted `<RemoteContent>` + atomic backup/rollback) so Collapse and the official launcher always stay in sync.
+* **Zero-Bloat On-Demand Voices (NTE)**
+  * Fresh installs ship only the base client (~5 GB lighter); installed voice packs on disk are automatically preserved and delta-updated, with optional per-language pre-install toggles (`CN / JP / EN / KR`) in Game Settings.
+* **Native Collapse Experience & 5-Language UI**
+  * Native `GameSettingsPage` with DirectX 11/12 forwarding (NTE), dynamic video background toggle, zero-dependency pure-C# **RGBA PNG overlay compositor** (version slogan + custom logo position/size/opacity), live regional media/news feeds, zero-reflection localization (`zh-CN`, `zh-TW`, `en-US`, `ja-JP`, `ko-KR`), and built-in dual-mirror self-update.
 
 ---
 
 ## Supported Games & Regions
 
-| Plugin | Game | Regions (Collapse Presets) | App ID | Official Launcher |
-| ------ | ---- | -------------------------- | ------ | ----------------- |
+| Plugin | Game | Collapse Region Presets | App ID | Official Launcher |
+| ------ | ---- | ----------------------- | ------ | ----------------- |
 | `Hi3Helper.Plugin.NTE` (`NTE.dll`) | **Neverness To Everness** (异环) | `Mainland China`, `Bilibili` | `1289` | `NTELauncher\NTEGame.exe` |
 | `Hi3Helper.Plugin.NTE` (`NTE.dll`) | **Neverness To Everness** (异环) | `Global` | `3000001` | `NTEGlobal\NTEGlobalGame.exe` |
 | `Hi3Helper.Plugin.NTE` (`NTE.dll`) | **Neverness To Everness** (异环) | `TW/HK/MO` | `2000013` | `NTETW\NTETWGame.exe` |
 | `Hi3Helper.Plugin.P5X` (`P5X.dll`) | **Persona 5: The Phantom X** | `Mainland China` | `1264` | `P5XLaunch\P5XGame.exe` |
 
-Each NTE region is registered as a standard Collapse region preset with its own install folder, settings profile, and media cache—switching regions works just like Collapse's built-in multi-region games.
-
-## Features
-
-* **Seamless Ghost Launcher & official authentication** — Keeps authentication and anti-cheat 100% official (zero login-protocol reverse-engineering or ban risk), while pre-main `PwAutoClick.dll` injection (`CREATE_SUSPENDED` + `DWMWA_CLOAK` + `/mute /disableVideo`) runs the official Qt launcher completely invisibly in the background with zero window/taskbar/tray flash or focus steal. In-game `QGameCoverWnd` login/QR overlays remain unaffected, and an auto-reveal safety net instantly surfaces the launcher if a conflict, update, or error dialog needs attention.
-* **Fast, MD5-verified downloads & multi-hop HDiffPatch updates** — Supports full installs, existing-install auto-detection, resumable `.tmp.identity` downloads, strict HTTP 206 checks, 512 MiB disk-space pre-flight, running-process locks, and shortest-cost multi-hop `HDIFF13` delta updates via upstream `SharpHPatchZ` v3 (no 2 GiB file limit).
-* **Pre-download support** — Detects official `PreReleaseStatus / Branch / Version` windows, caches content-addressed deltas and resources, and reuses them transparently on release day.
-* **On-demand voice management (NTE)** — Fresh installs ship only the base build; installed voices on disk are preserved and delta-updated automatically, with per-language pre-install toggles (`CN / JP / EN / KR`) in Game Settings.
-* **Native Game Settings & PNG Overlay Compositor** — Configure launch mode, DirectX 11/12 (NTE), dynamic video background, voice packs, and fine-grained **Slogan / Custom Logo** overlay layers (position, size, opacity, canvas dimensions, local path or HTTPS PNG) using a zero-dependency pure-managed RGBA compositor.
-* **Live regional media, news & 5-language UI** — Fetches live backgrounds/videos, official news, banners, and social links per region (including localized NTE Global pages and Iwplay Taiwan CMS feeds), with dynamic zero-reflection UI localization for `zh-CN`, `zh-TW`, `en-US`, `ja-JP`, and `ko-KR`.
-* **PatcherSDK state sync & standalone integrity exports** — Keeps official `PatcherSDK` metadata (`config.xml` with encrypted `<RemoteContent>`, `ResList.xml`, `tmp\client.xml`) synchronized with pre-write backups and atomic rollback, and exports `CheckGameIntegrity` / `RepairGame` for scripting.
-* **Automatic self-update** — Once imported, Collapse checks the `release` branch CDN automatically and updates `NTE.dll` / `P5X.dll` with MD5 verification.
+Each NTE region behaves like Collapse's built-in multi-region games: independent install path, independent settings profile, and independent media/news cache.
 
 ## Preview
 
@@ -43,52 +50,55 @@ Each NTE region is registered as a standard Collapse region preset with its own 
 | :-------------------: | :----------------------: |
 | <img alt="NTE in Collapse" src="https://github.com/user-attachments/assets/c4fa96c9-304a-4eca-bb7f-cfced7cd947a" /> | <img alt="P5X in Collapse" src="https://github.com/user-attachments/assets/051ea68d-bede-4061-bd5f-983ae93a042b" /> |
 
+---
+
 ## Installation & Auto-Update
 
-Requires Windows 10/11 x64 and **Collapse Launcher** supporting **Plugin Core API `0.1.7.0`**.
+Requires **Windows 10/11 x64** and **Collapse Launcher** supporting **Plugin Core API `0.1.7.0`**.
 
 1. Download the latest `NTE_*.zip` and/or `P5X_*.zip` from [Releases](https://github.com/Vohrt/Hi3Helper.Plugin.PerfectWorld/releases).
-2. In Collapse, open **Settings → Plugin Management**, click **Import Plugin**, and select the downloaded `.zip`.
-3. Restart Collapse, then pick **Neverness To Everness** (and your target region) or **Persona 5: The Phantom X** from the game selector.
-4. Click **Install** for a new installation, or **Locate Game** to bind an existing official install directory.
+2. In Collapse, open **Settings → Plugin Management**, click **Import Plugin**, and select the `.zip`.
+3. Restart Collapse and select **Neverness To Everness** (and your region) or **Persona 5: The Phantom X**.
+4. Click **Install** for a fresh install, or **Locate Game** to bind an existing official install directory.
 
-> **Auto-update**: Installed plugins check `release/<NTE|P5X>/manifest.json` on startup via two GitHub mirrors (`raw.githubusercontent.com` + `github.com/.../raw/...`) and update automatically after verification.
+> **Auto-Update**: Once imported, Collapse checks `release/<NTE|P5X>/manifest.json` on startup via dual GitHub mirrors (`raw.githubusercontent.com` + `github.com/.../raw/...`) and updates automatically with MD5 verification.
 
-## Launch Modes & Settings Notes
+## Launch Modes & Game Settings
 
-Open **Game Settings → Perfect World Plugin Settings** in Collapse to customize behavior per game/region:
+Open **Game Settings → Perfect World Plugin Settings** in Collapse to configure each game/region independently:
 
-| Launch Mode | Behavior |
-| ----------- | -------- |
-| **Auto-Click (Recommended)** | Pre-main injects the bundled native `PwAutoClick.dll` into the official Qt launcher (`CREATE_SUSPENDED` + `QueueUserAPC`) and triggers the real Play button once ready, preserving NTE's in-process voice/resource reconciliation. When **Seamless Launch (Hide Official Launcher)** is enabled (default), the launcher runs completely cloaked (`DWMWA_CLOAK` + `/mute /disableVideo`) with no taskbar/tray flash and auto-reveals on conflict/update/error dialogs or timeout. Requires running Collapse as **Administrator**; falls back to `/autoplay` when not elevated. |
-| **Fast `/autoplay`** | Launches `NTEGame.exe` / `P5XGame.exe` with `/launcher /directly /autoplay`. Does not require injection, but skips NTE's in-process voice updater. |
-| **Open Official Launcher** | Opens the official launcher normally for manual login/start. |
+| Option | Behavior |
+| ------ | -------- |
+| **Auto-Click Play Button** *(Default)* | Pre-main injects the bundled native `PwAutoClick.dll` (`CREATE_SUSPENDED` + `QueueUserAPC`) into the official Qt launcher and triggers the real Play button once ready, preserving NTE's in-process voice reconciliation. Requires Collapse to run as **Administrator**; automatically falls back to `/autoplay` when not elevated. |
+| **Seamless Launch (Hide Official Launcher)** *(Default: On)* | Runs the official launcher invisibly in Auto-Click mode (`DWMWA_CLOAK` + `/mute /disableVideo`, zero taskbar/tray flash or focus steal). In-game `QGameCoverWnd` login overlays remain visible; automatically uncloaks on conflicts (e.g. RTSS/Afterburner), updates, errors, or timeouts. Turn off for troubleshooting. |
+| **Fast `/autoplay`** | Starts `NTEGame.exe` / `P5XGame.exe` with `/launcher /directly /autoplay` without injection (skips NTE's in-process voice check). |
+| **Open Official Launcher (Manual)** | Opens the official launcher normally for manual interaction. |
 
-* **Custom start arguments**: Providing custom launch arguments in Collapse overrides the graphics API flag and skips auto-click so your arguments are honoured verbatim.
-* **Overlay layers**: Both NTE (built-in version slogan + optional custom logo) and P5X (optional custom logo) support `builtin`, local absolute PNG paths, or `https://` PNG URLs with configurable canvas size, X/Y coordinates, width/height, and opacity.
+* **Graphics API (NTE)**: Maps DirectX 11 / DirectX 12 cleanly through the official launcher's native `Config.ini [Setting]` (`Dx11=1/0`) and `gameCmd=-dx12` (custom user start arguments always take precedence).
+* **Overlay Layers**: Customize canvas dimensions and **Slogan / Custom Logo** layers (`builtin`, local PNG path, or `https://` PNG URL, with X/Y, width/height, and opacity).
+
+---
 
 ## Architecture & Building from Source
 
-The repository follows Collapse's **reusable publisher core + thin game plugin** pattern. Adding another `pw_sdk` game generally only requires a new thin project providing `PerfectWorldGameConfig` and `PerfectWorldNewsConfig`.
+Follows Collapse's **reusable publisher core + thin game plugin** design. Adding another `pw_sdk` game generally only requires a thin plugin project supplying `PerfectWorldGameConfig` and `PerfectWorldNewsConfig`.
 
 ```text
 Hi3Helper.Plugin.PerfectWorld/
 ├── Hi3Helper.Plugin.Core/        # Collapse Plugin SDK submodule (API 0.1.7.0)
 ├── SharpHDiffPatch.Core/         # Upstream SharpHPatchZ v3 submodule (>2 GiB safe)
-├── Hi3Helper.PerfectWorld.Core/  # Shared pw_sdk core (download, HDiff, preload, media, PNG overlay, i18n, PwAutoClick)
+├── Hi3Helper.PerfectWorld.Core/  # Shared pw_sdk core (installer, HDiff, preload, media, PNG overlay, i18n, Ghost Launcher)
 ├── Hi3Helper.Plugin.NTE/         # NTE thin plugin (CN / Bilibili / Global / TW/HK/MO presets)
 ├── Hi3Helper.Plugin.P5X/         # P5X thin plugin (CN preset)
-├── scripts/                      # Package PE32+ gate & native COM ABI smoke tests
-├── CompileAOTAndShip.bat         # Interactive/CLI NativeAOT build + Indexer + verification gates
+├── scripts/                      # PE32+ package gate & native COM ABI smoke tests
+├── CompileAOTAndShip.bat         # One-step NativeAOT publish + Indexer + verification gates
 └── Indexer.exe                   # Official Collapse PluginPackerAndIndexer (v1.3.0)
 ```
 
-### Prerequisites
+### Prerequisites & Build
 
 * [.NET SDK **11.0**](https://dotnet.microsoft.com/download/dotnet/11.0)
-* For NativeAOT publishing: **Visual Studio 2022/2026** with *Desktop development with C++* (provides `link.exe` & Windows SDK)
-
-### Build & Verify
+* For NativeAOT publishing: **Visual Studio 2022/2026** with *Desktop development with C++*
 
 ```powershell
 # Clone with submodules
@@ -101,17 +111,17 @@ dotnet build Hi3Helper.Plugin.PerfectWorld.slnx -c Debug
 .\CompileAOTAndShip.bat 1 2
 ```
 
-Equivalent manual publish (use `/p:PluginVersion=...`—never global `/p:Version=...`—so `Hi3Helper.Plugin.Core`'s `0.1.7.0` standard version is never overwritten):
+Equivalent manual NativeAOT publish (always pass `/p:PluginVersion=...`, never global `/p:Version=...`, so `Hi3Helper.Plugin.Core`'s `0.1.7.0` standard version stays intact):
 
 ```powershell
-dotnet publish Hi3Helper.Plugin.NTE/Hi3Helper.Plugin.NTE.csproj -c Release -r win-x64 /p:PublishProfile=ReleasePublish-O2 /p:PluginVersion=1.1.0
+dotnet publish Hi3Helper.Plugin.NTE/Hi3Helper.Plugin.NTE.csproj -c Release -r win-x64 /p:PublishProfile=ReleasePublish-O2 /p:PluginVersion=1.2.0
 .\Indexer.exe Hi3Helper.Plugin.NTE\publish\Release
-.\scripts\Test-PerfectWorldPackage.ps1 -PublishDir Hi3Helper.Plugin.NTE\publish\Release -Game NTE -ExpectedPluginVersion 1.1.0
-.\scripts\Test-PerfectWorldNativePlugin.ps1 -DllPath Hi3Helper.Plugin.NTE\publish\Release\NTE.dll -Game NTE -ExpectedPluginVersion 1.1.0
+.\scripts\Test-PerfectWorldPackage.ps1 -PublishDir Hi3Helper.Plugin.NTE\publish\Release -Game NTE -ExpectedPluginVersion 1.2.0
+.\scripts\Test-PerfectWorldNativePlugin.ps1 -DllPath Hi3Helper.Plugin.NTE\publish\Release\NTE.dll -Game NTE -ExpectedPluginVersion 1.2.0
 ```
 
-* `Hi3Helper.PerfectWorld.Core/Native/PwAutoClick.dll` is prebuilt and embedded; only rebuild it via `Hi3Helper.PerfectWorld.Core/Native/PwAutoClick/build.ps1` (from an x64 Native Tools shell) if you edit its C++ source.
-* Official releases are built, indexed, gate-checked, published to GitHub Releases, and synced to the `release` CDN branch automatically by `.github/workflows/release.yml`.
+* `Hi3Helper.PerfectWorld.Core/Native/PwAutoClick.dll` is prebuilt and embedded; only run `Hi3Helper.PerfectWorld.Core/Native/PwAutoClick/build.ps1` if you edit `PwAutoClick.cpp`.
+* Official releases are built, indexed, gate-checked, published to GitHub Releases, and synced to the `release` CDN branch automatically via `.github/workflows/release.yml`.
 
 ## Credits & License
 
