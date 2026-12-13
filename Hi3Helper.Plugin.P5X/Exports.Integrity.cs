@@ -35,7 +35,7 @@ public partial class Exports
     {
         string? install = ReadUtf16String(installPath, installPathLength);
         string? report = ReadUtf16String(reportPath, reportPathLength);
-        return PerfectWorldGameIntegrity.RunCheck(P5xCnPresetConfig.Config, install, report);
+        return PerfectWorldGameIntegrity.RunCheck(P5xRegionConfigs.DetectConfigForInstallPath(install), install, report);
     }
 
     private static unsafe int RepairGameManaged(
@@ -43,7 +43,7 @@ public partial class Exports
     {
         string? install = ReadUtf16String(installPath, installPathLength);
         string? report = ReadUtf16String(reportPath, reportPathLength);
-        return PerfectWorldGameIntegrity.RunRepair(P5xCnPresetConfig.Config, install, report);
+        return PerfectWorldGameIntegrity.RunRepair(P5xRegionConfigs.DetectConfigForInstallPath(install), install, report);
     }
 
     private static unsafe string? ReadUtf16String(char* ptr, int length)

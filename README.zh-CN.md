@@ -4,7 +4,7 @@
 
 为 [Collapse Launcher](https://github.com/CollapseLauncher/Collapse) 开发的 **完美世界 `pw_sdk` / PatcherSDK** 第三方插件集合。
 
-**《异环 / Neverness To Everness》** *（中国大陆 · Bilibili · 国际服 · 台港澳）* &nbsp;·&nbsp; **《女神异闻录：夜幕魅影 / P5X》** *（中国大陆）*
+**《异环 / Neverness To Everness》** *（中国大陆 · Bilibili · 国际服 · 台港澳）* &nbsp;·&nbsp; **《女神异闻录：夜幕魅影 / P5X》** *（中国大陆 · 台港澳 · 韩服 · 东南亚）*
 
 [English](README.md) &nbsp;|&nbsp; 简体中文 &nbsp;·&nbsp; [下载插件](https://github.com/Vohrt/Hi3Helper.Plugin.PerfectWorld/releases) &nbsp;·&nbsp; [CI / 发版](https://github.com/Vohrt/Hi3Helper.Plugin.PerfectWorld/actions/workflows/release.yml) &nbsp;·&nbsp; [反馈问题](https://github.com/Vohrt/Hi3Helper.Plugin.PerfectWorld/issues)
 
@@ -23,7 +23,7 @@
   * 通过 `CREATE_SUSPENDED` + `QueueUserAPC` 在官方 Qt 启动器首帧绘制前完成 `PwAutoClick.dll` 隐身接管（`DWMWA_CLOAK` + `/mute /disableVideo`），做到 **不弹窗、无任务栏/Alt+Tab/托盘残影、不抢焦点、无背景视频 GPU 与音频开销**。
   * 账号登录、扫码/短信/2FA、Bilibili/国际服/台服 SDK 与反作弊完全走官方原厂通道（**绝不触碰游戏主进程或反作弊，无逆向登录协议与封号隐患**）。游戏内 `QGameCoverWnd` 登录/支付浮层 100% 原生可用；内置 **智能按需显形安全网**，遇到 RTSS/Afterburner 冲突、更新或报错弹窗时会自动显形，绝不静默卡死。
 * **一套可复用 `pw_sdk` 发行商 Core，多游戏多区服原生支持**
-  * 同时覆盖 **《异环》4 个 Collapse 原生区服预设**（`Mainland China`、`Bilibili`、`Global`、`TW/HK/MO`——独立安装目录、独立设置、独立媒体与公告）以及 **《女神异闻录：夜幕魅影 / P5X》**（国服）。
+  * 同时覆盖 **《异环》4 个 Collapse 原生区服预设**（`Mainland China`、`Bilibili`、`Global`、`TW/HK/MO`）与 **《女神异闻录：夜幕魅影 / P5X》4 个独立 `pw_sdk` PC 区服预设**（`Mainland China`、`TW/HK/MO`、`Korea`、`Southeast Asia`）——每个区服均拥有独立安装目录、独立设置、独立媒体与公告。
 * **工业级下载与多跳 HDiffPatch 增量更新**
   * 基于上游 `SharpHPatchZ` v3 的最短字节多跳 `HDIFF13` 差分更新（**突破 2 GiB 单文件限制**）、分支变更自适应、版本预下载复用、MD5 强校验、`.tmp.identity` 断点续传与 HTTP 206 严格校验、进程占用保护、单焦点防抽搐进度上报，以及官方 `PatcherSDK` 记账同步（含加密 `<RemoteContent>` 与写入前自动备份/原子回滚），确保 Collapse 与官方启动器状态始终一致。
 * **异环按需语音管理（零冗余下载）**
@@ -41,8 +41,11 @@
 | `Hi3Helper.Plugin.NTE` (`NTE.dll`) | **异环**（Neverness To Everness） | `Global` | `3000001` | `NTEGlobal\NTEGlobalGame.exe` |
 | `Hi3Helper.Plugin.NTE` (`NTE.dll`) | **异环**（Neverness To Everness） | `TW/HK/MO` | `2000013` | `NTETW\NTETWGame.exe` |
 | `Hi3Helper.Plugin.P5X` (`P5X.dll`) | **女神异闻录：夜幕魅影**（P5X） | `Mainland China` | `1264` | `P5XLaunch\P5XGame.exe` |
+| `Hi3Helper.Plugin.P5X` (`P5X.dll`) | **女神异闻录：夜幕魅影**（P5X） | `TW/HK/MO` | `2000005` | `P5XGAT\P5XGATGame.exe` |
+| `Hi3Helper.Plugin.P5X` (`P5X.dll`) | **女神异闻录：夜幕魅影**（P5X） | `Korea` | `1000150` | `P5XKOR\P5XKORGame.exe` |
+| `Hi3Helper.Plugin.P5X` (`P5X.dll`) | **女神异闻录：夜幕魅影**（P5X） | `Southeast Asia` | `2000018` | `P5XLaunch\P5XGame.exe` |
 
-《异环》4 个区服采用与 Collapse 内置游戏一致的多区服切换设计：每个区服各自维护独立的本地客户端目录、插件配置与主页媒体缓存。
+《异环》与 P5X 的所有区服均采用与 Collapse 内置游戏一致的多区服切换设计：每个区服各自维护独立的本地客户端目录、插件配置与主页媒体缓存。
 
 ## 界面预览
 
@@ -89,7 +92,7 @@ Hi3Helper.Plugin.PerfectWorld/
 ├── SharpHDiffPatch.Core/         # 上游 SharpHPatchZ v3 子模块（无 2 GiB 上限）
 ├── Hi3Helper.PerfectWorld.Core/  # 发行商 Core（下载、多跳差分、预下载、媒体、PNG 合成、五语本地化、Ghost Launcher）
 ├── Hi3Helper.Plugin.NTE/         # 异环薄插件（国服 / B 站 / 国际服 / 台港澳四预设）
-├── Hi3Helper.Plugin.P5X/         # P5X 薄插件（国服预设）
+├── Hi3Helper.Plugin.P5X/         # P5X 薄插件（国服 / 台港澳 / 韩服 / 东南亚四预设）
 ├── scripts/                      # PE32+ 包内容门禁与原生 COM ABI 冒烟测试脚本
 ├── CompileAOTAndShip.bat         # 一键 NativeAOT 编译 + Indexer + 门禁自检
 └── Indexer.exe                   # Collapse 官方 PluginPackerAndIndexer（v1.3.0）

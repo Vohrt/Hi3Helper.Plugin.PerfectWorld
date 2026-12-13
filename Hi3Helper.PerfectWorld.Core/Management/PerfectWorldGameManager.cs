@@ -877,8 +877,7 @@ public partial class PerfectWorldGameManager : GameManagerBase
                     if (string.IsNullOrWhiteSpace(raw)) continue;
 
                     string candidate = raw.Trim().Trim('"');
-                    if (Directory.Exists(candidate) &&
-                        File.Exists(Path.Combine(candidate, _config.GameExecutableRelativePath)))
+                    if (IsMatchingInstallCandidate(candidate))
                     {
                         SharedStatic.InstanceLogger?.LogInformation(
                             "[PerfectWorldManager] Auto-discovered existing install path from registry ({SubKey}): {Path}",
@@ -895,6 +894,62 @@ public partial class PerfectWorldGameManager : GameManagerBase
         }
 
         return Task.FromResult<string?>(null);
+    }
+
+    /// <summary>
+    ///     Validates that an existing directory candidate matches this region's executable, install markers, and
+    ///     vendor launcher <c>Config\Config.ini</c> (<c>GameID</c> and <c>Branch</c>), preventing regions sharing
+    ///     directory/executable names (such as P5X CN vs SEA or NTE CN vs Bilibili) from cross-claiming installs.
+    /// </summary>
+    internal bool IsMatchingInstallCandidate(string candidate)
+    {
+        if (string.IsNullOrWhiteSpace(candidate) || !Directory.Exists(candidate))
+            return false;
+
+        if (!File.Exists(Path.Combine(candidate, _config.GameExecutableRelativePath)))
+            return false;
+
+        foreach (string marker in _config.InstallMarkerRelativePaths)
+        {
+            if (string.IsNullOrEmpty(marker)) continue;
+            if (!File.Exists(Path.Combine(candidate, marker)))
+                return false;
+        }
+
+        string launcherIni = Path.Combine(candidate, _config.LauncherRootDirName, _config.LauncherVersionIniRelativePath);
+        if (File.Exists(launcherIni))
+        {
+            try
+            {
+                foreach (string line in File.ReadLines(launcherIni))
+                {
+                    int sep = line.IndexOf('=');
+                    if (sep <= 0) continue;
+
+                    string key = line[..sep].Trim();
+                    string val = line[(sep + 1)..].Trim().Trim('"');
+                    if (string.IsNullOrEmpty(val)) continue;
+
+                    if (key.Equals("GameID", StringComparison.OrdinalIgnoreCase) &&
+                        !val.Equals(_config.AppId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return false;
+                    }
+
+                    if (key.Equals("Branch", StringComparison.OrdinalIgnoreCase) &&
+                        !val.Equals(_config.LauncherBranch, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return false;
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore unreadable INI and rely on the marker check above.
+            }
+        }
+
+        return true;
     }
 
     public override void LoadConfig() { }

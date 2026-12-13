@@ -4,7 +4,7 @@
 
 Third-party [Collapse Launcher](https://github.com/CollapseLauncher/Collapse) plugins for **Perfect World `pw_sdk` / PatcherSDK** games.
 
-**Neverness To Everness** *(Mainland China · Bilibili · Global · TW/HK/MO)* &nbsp;·&nbsp; **Persona 5: The Phantom X** *(Mainland China)*
+**Neverness To Everness** *(Mainland China · Bilibili · Global · TW/HK/MO)* &nbsp;·&nbsp; **Persona 5: The Phantom X** *(Mainland China · TW/HK/MO · Korea · Southeast Asia)*
 
 English &nbsp;|&nbsp; [简体中文](README.zh-CN.md) &nbsp;·&nbsp; [Releases](https://github.com/Vohrt/Hi3Helper.Plugin.PerfectWorld/releases) &nbsp;·&nbsp; [CI / Actions](https://github.com/Vohrt/Hi3Helper.Plugin.PerfectWorld/actions/workflows/release.yml) &nbsp;·&nbsp; [Issues](https://github.com/Vohrt/Hi3Helper.Plugin.PerfectWorld/issues)
 
@@ -23,7 +23,7 @@ Most third-party launchers for Perfect World titles force an awkward trade-off: 
   * Launches the official Qt launcher completely cloaked before its first window frame (`CREATE_SUSPENDED` + `DWMWA_CLOAK` + `/mute /disableVideo`) — **no popup flash, no taskbar/Alt+Tab/tray flicker, no focus steal, no background video GPU/audio load**.
   * Authentication, QR/SMS/2FA, Bilibili/Global/Iwplay SDKs, and anti-cheat stay **100% official** (never touches the game executable or reverse-engineers login protocols). In-game `QGameCoverWnd` login & payment overlays work natively, and a built-in **auto-reveal safety net** immediately surfaces the window if an RTSS/Afterburner conflict, update, or error needs your attention.
 * **One Shared `pw_sdk` Core — Multi-Game & Multi-Region**
-  * Supports **Neverness To Everness** across all 4 Collapse-native region presets (`Mainland China`, `Bilibili`, `Global`, `TW/HK/MO` — each with independent folders, settings, media, and news) alongside **Persona 5: The Phantom X** (`Mainland China`).
+  * Supports **Neverness To Everness** across all 4 Collapse-native region presets (`Mainland China`, `Bilibili`, `Global`, `TW/HK/MO`) and **Persona 5: The Phantom X** across all 4 standalone `pw_sdk` PC region presets (`Mainland China`, `TW/HK/MO`, `Korea`, `Southeast Asia`) — each with independent folders, settings, media, and news.
 * **Fast, Safe Downloads & Multi-Hop Delta Patching**
   * Shortest-cost Dijkstra multi-hop `HDIFF13` delta updates powered by upstream `SharpHPatchZ` v3 (**no 2 GiB file size cap**), automatic live branch migration, pre-download caching & release-day reuse, MD5 verification, resumable `.tmp.identity` HTTP 206 downloads, smooth single-focus progress reporting, and synchronized official `PatcherSDK` state (encrypted `<RemoteContent>` + atomic backup/rollback) so Collapse and the official launcher always stay in sync.
 * **Zero-Bloat On-Demand Voices (NTE)**
@@ -41,8 +41,11 @@ Most third-party launchers for Perfect World titles force an awkward trade-off: 
 | `Hi3Helper.Plugin.NTE` (`NTE.dll`) | **Neverness To Everness** (异环) | `Global` | `3000001` | `NTEGlobal\NTEGlobalGame.exe` |
 | `Hi3Helper.Plugin.NTE` (`NTE.dll`) | **Neverness To Everness** (异环) | `TW/HK/MO` | `2000013` | `NTETW\NTETWGame.exe` |
 | `Hi3Helper.Plugin.P5X` (`P5X.dll`) | **Persona 5: The Phantom X** | `Mainland China` | `1264` | `P5XLaunch\P5XGame.exe` |
+| `Hi3Helper.Plugin.P5X` (`P5X.dll`) | **Persona 5: The Phantom X** | `TW/HK/MO` | `2000005` | `P5XGAT\P5XGATGame.exe` |
+| `Hi3Helper.Plugin.P5X` (`P5X.dll`) | **Persona 5: The Phantom X** | `Korea` | `1000150` | `P5XKOR\P5XKORGame.exe` |
+| `Hi3Helper.Plugin.P5X` (`P5X.dll`) | **Persona 5: The Phantom X** | `Southeast Asia` | `2000018` | `P5XLaunch\P5XGame.exe` |
 
-Each NTE region behaves like Collapse's built-in multi-region games: independent install path, independent settings profile, and independent media/news cache.
+Each NTE and P5X region behaves like Collapse's built-in multi-region games: independent install path, independent settings profile, and independent media/news cache.
 
 ## Preview
 
@@ -89,7 +92,7 @@ Hi3Helper.Plugin.PerfectWorld/
 ├── SharpHDiffPatch.Core/         # Upstream SharpHPatchZ v3 submodule (>2 GiB safe)
 ├── Hi3Helper.PerfectWorld.Core/  # Shared pw_sdk core (installer, HDiff, preload, media, PNG overlay, i18n, Ghost Launcher)
 ├── Hi3Helper.Plugin.NTE/         # NTE thin plugin (CN / Bilibili / Global / TW/HK/MO presets)
-├── Hi3Helper.Plugin.P5X/         # P5X thin plugin (CN preset)
+├── Hi3Helper.Plugin.P5X/         # P5X thin plugin (CN / TW/HK/MO / Korea / Southeast Asia presets)
 ├── scripts/                      # PE32+ package gate & native COM ABI smoke tests
 ├── CompileAOTAndShip.bat         # One-step NativeAOT publish + Indexer + verification gates
 └── Indexer.exe                   # Official Collapse PluginPackerAndIndexer (v1.3.0)

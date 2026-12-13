@@ -1,5 +1,6 @@
 using System;
 using System.Text;
+using Hi3Helper.PerfectWorld.Core.Localization;
 
 namespace Hi3Helper.PerfectWorld.Core.Utils;
 
@@ -20,9 +21,42 @@ namespace Hi3Helper.PerfectWorld.Core.Utils;
 /// </summary>
 internal static class PerfectWorldSocialMediaIcons
 {
+    /// <summary>
+    ///     Refines a CSS class-derived social key using the target <paramref name="clickUrl"/> host when a regional
+    ///     page reuses CN sprite classes (e.g. P5X Korea maps <c>share-icon-sina/qq/weixin</c> to Naver/YouTube/Discord).
+    /// </summary>
+    internal static string InferKeyFromUrl(string? clickUrl, string fallbackKey)
+    {
+        if (!string.IsNullOrWhiteSpace(clickUrl) &&
+            Uri.TryCreate(clickUrl, UriKind.Absolute, out Uri? uri))
+        {
+            string host = uri.Host.ToLowerInvariant();
+            if (host.Contains("naver.com", StringComparison.Ordinal)) return "naver";
+            if (host.Contains("youtube.com", StringComparison.Ordinal) ||
+                host.Contains("youtu.be", StringComparison.Ordinal)) return "youtube";
+            if (host.Contains("discord.com", StringComparison.Ordinal) ||
+                host.Contains("discord.gg", StringComparison.Ordinal)) return "discord";
+            if (host.Contains("facebook.com", StringComparison.Ordinal) ||
+                host.Contains("fb.com", StringComparison.Ordinal)) return "facebook";
+            if (host == "x.com" ||
+                host.EndsWith(".x.com", StringComparison.Ordinal) ||
+                host.Contains("twitter.com", StringComparison.Ordinal)) return "x";
+            if (host.Contains("instagram.com", StringComparison.Ordinal)) return "instagram";
+            if (host.Contains("tiktok.com", StringComparison.Ordinal)) return "tiktok";
+            if (host.Contains("reddit.com", StringComparison.Ordinal)) return "reddit";
+            if (host.Contains("twitch.tv", StringComparison.Ordinal)) return "twitch";
+            if (host.Contains("gamer.com.tw", StringComparison.Ordinal)) return "bahamut";
+            if (host.Contains("bilibili.com", StringComparison.Ordinal)) return "bilibili";
+            if (host.Contains("csbot.iwplay.com.tw", StringComparison.Ordinal)) return "service";
+        }
+
+        return fallbackKey;
+    }
+
     /// <summary>Resolve a human-friendly display name for a platform key (the <c>icon-XXX</c> class).</summary>
     internal static string ResolveDisplayName(string? key, string? fallbackTip = null)
     {
+        PerfectWorldLang lang = PerfectWorldLocalization.ResolveLanguage();
         string normalized = key?.Trim().ToLowerInvariant() ?? string.Empty;
         string? mapped = normalized switch
         {
@@ -32,8 +66,22 @@ internal static class PerfectWorldSocialMediaIcons
             "taptap"                    => "TapTap",
             "hykb"                      => "好游快爆",
             "tjd"                       => "塔吉多",
-            "kf" or "service" or "cs"   => "官方客服",
-            "bbs" or "web" or "home"    => "官方网站",
+            "kf" or "service" or "cs"   => lang switch
+            {
+                PerfectWorldLang.ZhCn or PerfectWorldLang.ZhTw => "官方客服",
+                PerfectWorldLang.JaJp                          => "カスタマーサポート",
+                PerfectWorldLang.KoKr                          => "고객센터",
+                _                                              => "Customer Support"
+            },
+            "bbs" or "web" or "home"    => lang switch
+            {
+                PerfectWorldLang.ZhCn => "官方网站",
+                PerfectWorldLang.ZhTw => "官方網站",
+                PerfectWorldLang.JaJp => "公式サイト",
+                PerfectWorldLang.KoKr => "공식 홈페이지",
+                _                     => "Official Website"
+            },
+            "naver" or "lounge"         => lang == PerfectWorldLang.KoKr ? "네이버 게임 라운지" : "Naver Lounge",
             "pay"                       => "官方充值中心",
             "x" or "twitter"            => "X (Twitter)",
             "youtube" or "ytb" or "yt"  => "YouTube",
@@ -67,6 +115,7 @@ internal static class PerfectWorldSocialMediaIcons
             "tjd"                       => Tjd,
             "kf" or "service" or "cs"   => Kf,
             "bbs" or "web" or "home"    => Bbs,
+            "naver" or "lounge"         => Naver,
             "pay"                       => Pay,
             "x" or "twitter"            => XTwitter,
             "youtube" or "ytb" or "yt"  => YouTube,
@@ -180,6 +229,11 @@ internal static class PerfectWorldSocialMediaIcons
         "<path fill=\"#fff\" d=\"M7.4 3.4l2.1 2.1h5l2.1-2.1 1.3 1.3-1.4 1.4H18a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3v-8a3 3 0 0 1 3-3h1.5L6.1 4.7l1.3-1.3z\"/>" +
         "<rect x=\"7.5\" y=\"10.5\" width=\"2.2\" height=\"3.2\" rx=\"1\" fill=\"#222\"/>" +
         "<rect x=\"14.3\" y=\"10.5\" width=\"2.2\" height=\"3.2\" rx=\"1\" fill=\"#222\"/></svg>";
+
+    private const string Naver =
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\">" +
+        "<rect x=\"3\" y=\"3\" width=\"18\" height=\"18\" rx=\"4\" fill=\"#fff\"/>" +
+        "<path fill=\"#222\" d=\"M7.5 7h2.8l3.4 5.3V7h2.8v10h-2.8l-3.4-5.3V17H7.5V7z\"/></svg>";
 
     private const string Fallback =
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\">" +

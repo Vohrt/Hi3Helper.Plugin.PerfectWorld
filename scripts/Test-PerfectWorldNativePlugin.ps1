@@ -20,12 +20,12 @@ Write-Host "[AbiSmoke] Probing native COM ABI for $Game at: $resolvedDll"
 $expectedProfiles = if ($Game -eq 'NTE') {
     @('NevernessToEverness', 'NevernessToEvernessBilibili', 'NevernessToEvernessGlobal', 'NevernessToEvernessTaiwan')
 } else {
-    @('PersonaFiveThePhantomX')
+    @('PersonaFiveThePhantomX', 'PersonaFiveThePhantomXTaiwan', 'PersonaFiveThePhantomXKorea', 'PersonaFiveThePhantomXSea')
 }
 $expectedZones = if ($Game -eq 'NTE') {
     @('Mainland China', 'Bilibili', 'Global', 'TW/HK/MO')
 } else {
-    @('Mainland China')
+    @('Mainland China', 'TW/HK/MO', 'Korea', 'Southeast Asia')
 }
 $expectedPluginNameEn = if ($Game -eq 'NTE') { 'Neverness To Everness Plugin' } else { 'Persona 5: The Phantom X Plugin' }
 

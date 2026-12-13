@@ -1,7 +1,7 @@
 # AGENTS.md — Hi3Helper.Plugin.PerfectWorld
 
 为 [Collapse Launcher](https://github.com/CollapseLauncher/Collapse) 开发 **完美世界 `pw_sdk` / PatcherSDK** 第三方插件集合，采用 **可复用发行商 Core + 每游戏薄插件** 架构。
-当前支持：**《异环 / Neverness To Everness》**（UE5，中国大陆 / Bilibili / 国际服 / 台港澳 4 个 Collapse 原生区服预设）与 **《女神异闻录：夜幕魅影 / P5X》**（Unity IL2CPP，中国大陆）。
+当前支持：**《异环 / Neverness To Everness》**（UE5，中国大陆 / Bilibili / 国际服 / 台港澳 4 个 Collapse 原生区服预设）与 **《女神异闻录：夜幕魅影 / P5X》**（Unity IL2CPP，中国大陆 / 台港澳 / 韩服 / 东南亚 4 个 Collapse 原生区服预设）。
 
 ---
 
@@ -28,7 +28,7 @@ Hi3Helper.Plugin.PerfectWorld/
 │   ├── Native/PwAutoClick/                     # PwAutoClick.cpp + build.ps1 -> 预编译嵌入 ../PwAutoClick.dll
 │   └── Utils/                                  # PatcherXml0 加解密、纯 C# RGBA PNG 合成器、qres 提取、进程探针
 ├── Hi3Helper.Plugin.NTE/               # 异环薄插件 (AssemblyName: NTE；4 区服配置见 NteRegionConfigs.cs)
-├── Hi3Helper.Plugin.P5X/               # P5X 薄插件 (AssemblyName: P5X；国服配置见 P5xCnPresetConfig.cs)
+├── Hi3Helper.Plugin.P5X/               # P5X 薄插件 (AssemblyName: P5X；4 区服配置见 P5xRegionConfigs.cs)
 ├── Directory.Build.targets             # 隔离传向子模块的 Version* 属性，按 /p:PluginVersion 生成 PluginVersion.g.cs
 ├── Indexer.exe                         # 官方 Collapse PluginPackerAndIndexer v1.3.0 (.NET 11)
 ├── CompileAOTAndShip.bat               # 一键 NativeAOT 发布 + 去符号 + Indexer + 门禁
@@ -39,7 +39,7 @@ Hi3Helper.Plugin.PerfectWorld/
 ```
 
 ### 扩展新 `pw_sdk` 游戏 / 区服
-- **新增同游戏区服**（如 NTE）：在 `NteRegionConfigs.cs` 新增 `NteRegionDescriptor`（使用 Collapse 宿主 `_GameClientRegions` 内置英文 `ZoneName` 键与独立 `SettingsProfileKey`），加入 `NteRegionConfigs.All` 即可自动注册为独立预设。
+- **新增同游戏区服**（如 NTE / P5X）：在 `NteRegionConfigs.cs` / `P5xRegionConfigs.cs` 新增区服描述符（使用 Collapse 宿主 `_GameClientRegions` 内置英文 `ZoneName` 键与独立 `SettingsProfileKey`），加入对应 `All` 列表并在 `Plugin.cs` 注册即可自动作为独立预设加载。
 - **新增新 `pw_sdk` 游戏**：参考 `Hi3Helper.Plugin.P5X` 新建薄插件工程，提供 `PerfectWorldGameConfig` 与 `PerfectWorldNewsConfig`，并同步注册到 `.slnx`、`CompileAOTAndShip.bat`、测试脚本与 `.github/workflows/`。
 
 ---
@@ -50,7 +50,7 @@ Hi3Helper.Plugin.PerfectWorld/
 - **已验证能力**：
   - `.NET 11` + `Hi3Helper.Plugin.Core` API `0.1.7.0` + `SharpHPatchZ` v3 多跳无 2 GiB 上限差分 + 预下载复用。
   - **Ghost Launcher 无感隐身启动（`v1.2.0`）**：`CREATE_SUSPENDED` + `QueueUserAPC` 预注入 `PwAutoClick.dll`，经 `LdrRegisterDllNotification` 挂钩 `qwindows.dll`，以 `DWMWA_CLOAK = 1` + `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` + `/mute /disableVideo` 全程隐身；游戏进程拉起后豁免游戏内 `QGameCoverWnd` 登录/支付浮层；冲突/更新/错误/`MessageBoxW`/超时自动触发 `PWAC_REVEAL_EVENT` 显形；设置页提供 `launch.hide_official_launcher`（默认开）；NTE 经官方启动器正确通过 `Config.ini [Setting] Dx11=1/0` 与 `gameCmd=-dx12` 传递图形 API。
-  - NTE 4 区服原生预设（共享 4.5s 并发冷启动预热）、按需语音保留与同步、原生 `GameSettingsPage` + 纯 C# PNG 叠加层合成器、零反射 5 语本地化、`PatcherSDK` 加密 `<RemoteContent>` + 自动备份/原子回滚、并发下载单焦点进度上报。
+  - NTE 与 P5X 均支持 4 区服原生预设（各共享 4.5s 并发冷启动预热；P5X 覆盖中国大陆 / 台港澳 `2000005` / 韩服 `1000150` / 东南亚 `2000018`，并按 `GameID` + `Branch` 区分同路径的 CN 与 SEA）、按需语音保留与同步、原生 `GameSettingsPage` + 纯 C# PNG 叠加层合成器、零反射 5 语本地化、`PatcherSDK` 加密 `<RemoteContent>` + 自动备份/原子回滚、并发下载单焦点进度上报。
 - **发布与真机习惯**：用户使用安装版 Collapse（当前 `1.84.10`）；**不要直接部署到本地 `_plugins\`**，本地验证通过后推送 `origin/main` 并触发 GitHub Actions `release.yml` 发版，由 Collapse 自更新拉取验证。
 - **工具链命令提示**：
   - 沙箱内 `git` 联网走 OpenSSL：`git -c http.sslBackend=openssl fetch`；推送使用 `gh` 凭据助手：`git -c http.sslBackend=openssl -c "credential.helper=" -c "credential.helper=!gh auth git-credential" push origin main`。
@@ -98,7 +98,7 @@ gh workflow run release.yml -R Vohrt/Hi3Helper.Plugin.PerfectWorld --ref main -f
 ### COM ABI、宿主生命周期与本地化
 5. **原生 COM 互操作**：NativeAOT 输出 `NTE.dll` / `P5X.dll`（导出 `TryGetApiExport`）。`MANUALCOM`（`ReleaseNoReflection`）下 `GetPlugin()` 与 `GetPresetConfig()` 返回原始 `IUnknown*`，调用前须经 vtable slot 0 做 `QueryInterface`；PowerShell 7 中 `Marshal.QueryInterface` 传 `ref Guid` 会触发 `CS9191`，探针脚本须走原生 vtable 委托。
 6. **同步状态查询 + 多预设并发预热**：`IGameVersion.GetGameState()` 同步无 await；本地版本靠懒读磁盘，远端版本靠 `InitAsync` 预取。Collapse 的 `PluginInfo.Initialize` **串行** `foreach` 等待各预设的 `InitAsync`，多区服插件必须共享单次**并发**预热（统一 4.5s 上限），避免海外 CDN 慢/超时导致启动耗时成倍放大。
-7. **区服键不可本地化**：Collapse 以 `launcherMetadataConfig[GameName][ZoneName]` 作持久键并用宿主 `_GameClientRegions` 翻译显示名。`GameName`、`ZoneName`（`Mainland China` / `Bilibili` / `Global` / `TW/HK/MO`）、`ProfileName` 必须保持语言无关的英文常量，仅对展示文本与设置页做 5 语本地化。
+7. **区服键不可本地化**：Collapse 以 `launcherMetadataConfig[GameName][ZoneName]` 作持久键并用宿主 `_GameClientRegions` 翻译显示名。`GameName`、`ZoneName`（`Mainland China` / `Bilibili` / `Global` / `TW/HK/MO` / `Korea` / `Southeast Asia`）、`ProfileName` 必须保持语言无关的英文常量，仅对展示文本与设置页做 5 语本地化。
 8. **先要背景、后给路径**：宿主先调 `GetBackgroundEntries` 再 `SetGamePath`。媒体侧必须按 `EffectiveProfileKey`（区分同 `AppId` 的 CN 与 Bilibili）持久化 `install.path` 并在首次加载复用。
 9. **分支自适应**：`config.GameResBranch` 仅作种子；拼资源 URL 一律使用 `Manager.EffectiveGameResBranch`。
 

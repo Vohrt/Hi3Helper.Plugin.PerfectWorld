@@ -481,11 +481,11 @@ public static class PerfectWorldLocalization
             },
             "P5x.PluginDesc" => lang switch
             {
-                PerfectWorldLang.ZhCn => "Collapse 启动器《女神异闻录：夜幕魅影》(P5X) 插件。",
-                PerfectWorldLang.ZhTw => "Collapse 啟動器《女神異聞錄：夜幕魅影》(P5X) 外掛。",
-                PerfectWorldLang.JaJp => "Collapse Launcher 用「ペルソナ5: The Phantom X (P5X)」プラグイン。",
-                PerfectWorldLang.KoKr => "Collapse Launcher용 페르소나 5: 더 팬텀 X (P5X) 플러그인.",
-                _                     => "Persona 5: The Phantom X (P5X) plugin for Collapse Launcher."
+                PerfectWorldLang.ZhCn => "Collapse 启动器《女神异闻录：夜幕魅影》(P5X) 多区服插件（支持国服/台港澳服/韩服/东南亚服）。",
+                PerfectWorldLang.ZhTw => "Collapse 啟動器《女神異聞錄：夜幕魅影》(P5X) 多區服外掛（支援陸服/台港澳服/韓服/東南亞服）。",
+                PerfectWorldLang.JaJp => "Collapse Launcher 用「ペルソナ5: The Phantom X (P5X)」マルチリージョンプラグイン（CN / TW / KR / SEA）。",
+                PerfectWorldLang.KoKr => "Collapse Launcher용 페르소나 5: 더 팬텀 X (P5X) 멀티 리전 플러그인 (CN / TW / KR / SEA).",
+                _                     => "Multi-region Persona 5: The Phantom X (P5X) plugin for Collapse Launcher (CN / TW / KR / SEA)."
             },
             "P5x.ZoneFullName.CN" => lang switch
             {
@@ -494,6 +494,30 @@ public static class PerfectWorldLocalization
                 PerfectWorldLang.JaJp => "Persona 5: The Phantom X（中国大陸）",
                 PerfectWorldLang.KoKr => "페르소나 5: 더 팬텀 X (중국 본토)",
                 _                     => "Persona 5: The Phantom X (Mainland China)"
+            },
+            "P5x.ZoneFullName.Taiwan" => lang switch
+            {
+                PerfectWorldLang.ZhCn => "女神异闻录：夜幕魅影（台港澳服）",
+                PerfectWorldLang.ZhTw => "女神異聞錄：夜幕魅影（台港澳服）",
+                PerfectWorldLang.JaJp => "Persona 5: The Phantom X（台湾・香港・マカオ版）",
+                PerfectWorldLang.KoKr => "페르소나 5: 더 팬텀 X (대만/홍콩/마카오)",
+                _                     => "Persona 5: The Phantom X (Taiwan / HK / MO)"
+            },
+            "P5x.ZoneFullName.Korea" => lang switch
+            {
+                PerfectWorldLang.ZhCn => "女神异闻录：夜幕魅影（韩服）",
+                PerfectWorldLang.ZhTw => "女神異聞錄：夜幕魅影（韓服）",
+                PerfectWorldLang.JaJp => "Persona 5: The Phantom X（韓国版）",
+                PerfectWorldLang.KoKr => "페르소나 5: 더 팬텀 X (한국 서버)",
+                _                     => "Persona 5: The Phantom X (Korea)"
+            },
+            "P5x.ZoneFullName.SEA" => lang switch
+            {
+                PerfectWorldLang.ZhCn => "女神异闻录：夜幕魅影（东南亚服）",
+                PerfectWorldLang.ZhTw => "女神異聞錄：夜幕魅影（東南亞服）",
+                PerfectWorldLang.JaJp => "Persona 5: The Phantom X（東南アジア版）",
+                PerfectWorldLang.KoKr => "페르소나 5: 더 팬텀 X (동남아시아)",
+                _                     => "Persona 5: The Phantom X (Southeast Asia)"
             },
             "P5x.ZoneDesc" => lang switch
             {
