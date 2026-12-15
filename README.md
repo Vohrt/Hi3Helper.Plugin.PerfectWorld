@@ -35,19 +35,18 @@ Most third-party launchers for Perfect World titles force an awkward trade-off: 
 
 ## Supported Games & Regions
 
-| Plugin | Game | Collapse Region Presets | App ID | Official Launcher |
-| ------ | ---- | ----------------------- | ------ | ----------------- |
-| `Hi3Helper.Plugin.NTE` (`NTE.dll`) | **Neverness To Everness** (异环) | `Mainland China`, `Bilibili` | `1289` | `NTELauncher\NTEGame.exe` |
-| `Hi3Helper.Plugin.NTE` (`NTE.dll`) | **Neverness To Everness** (异环) | `Global` | `3000001` | `NTEGlobal\NTEGlobalGame.exe` |
-| `Hi3Helper.Plugin.NTE` (`NTE.dll`) | **Neverness To Everness** (异环) | `TW/HK/MO` | `2000013` | `NTETW\NTETWGame.exe` |
-| `Hi3Helper.Plugin.P5X` (`P5X.dll`) | **Persona 5: The Phantom X** | `Mainland China` | `1264` | `P5XLaunch\P5XGame.exe` |
-| `Hi3Helper.Plugin.P5X` (`P5X.dll`) | **Persona 5: The Phantom X** | `TW/HK/MO` | `2000005` | `P5XGAT\P5XGATGame.exe` |
-| `Hi3Helper.Plugin.P5X` (`P5X.dll`) | **Persona 5: The Phantom X** | `Korea` | `1000150` | `P5XKOR\P5XKORGame.exe` |
-| `Hi3Helper.Plugin.P5X` (`P5X.dll`) | **Persona 5: The Phantom X** | `Southeast Asia` | `2000018` | `P5XLaunch\P5XGame.exe` |
-| `Hi3Helper.Plugin.ToF` (`ToF.dll`) | **Tower of Fantasy** (幻塔) | `Mainland China` | `1256` | `WmGpLaunch\WmgpMobileGame.exe` *(x86)* |
-| `Hi3Helper.Plugin.ToF` (`ToF.dll`) | **Tower of Fantasy** (幻塔) | `Global` *(EN / JP / KR / SEA unified)* | `1000129` | `HottaLaunch\HottaGame.exe` |
-| `Hi3Helper.Plugin.ToF` (`ToF.dll`) | **Tower of Fantasy** (幻塔) | `TW/HK/MO` | `2000003` | `WmGpLaunch\WmgpMobileGame.exe` |
-
+| Plugin                               | Game                             | Collapse Region Presets                 | App ID    | Official Launcher                       |
+| :----------------------------------- | :------------------------------- | :-------------------------------------- | :-------- | :-------------------------------------- |
+| `Hi3Helper.Plugin.NTE` (`NTE.dll`)   | **Neverness To Everness**        | `Mainland China`, `Bilibili`            | `1289`    | `NTELauncher\NTEGame.exe`               |
+|                                      |                                  | `Global`                                | `3000001` | `NTEGlobal\NTEGlobalGame.exe`           |
+|                                      |                                  | `TW/HK/MO`                              | `2000013` | `NTETW\NTETWGame.exe`                   |
+| `Hi3Helper.Plugin.P5X` (`P5X.dll`)   | **Persona 5: The Phantom X**     | `Mainland China`                        | `1264`    | `P5XLaunch\P5XGame.exe`                 |
+|                                      |                                  | `TW/HK/MO`                              | `2000005` | `P5XGAT\P5XGATGame.exe`                 |
+|                                      |                                  | `Korea`                                 | `1000150` | `P5XKOR\P5XKORGame.exe`                 |
+|                                      |                                  | `Southeast Asia`                        | `2000018` | `P5XLaunch\P5XGame.exe`                 |
+| `Hi3Helper.Plugin.ToF` (`ToF.dll`)   | **Tower of Fantasy**             | `Mainland China`                        | `1256`    | `WmGpLaunch\WmgpMobileGame.exe` *(x86)* |
+|                                      |                                  | `Global` *(EN / JP / KR / SEA unified)* | `1000129` | `HottaLaunch\HottaGame.exe`             |
+|                                      |                                  | `TW/HK/MO`                              | `2000003` | `WmGpLaunch\WmgpMobileGame.exe`         |
 Each region across NTE, P5X, and Tower of Fantasy behaves like Collapse's built-in multi-region games: independent install path, independent settings profile, and independent media/news cache.
 
 ## Preview

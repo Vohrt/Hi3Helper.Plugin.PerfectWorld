@@ -35,18 +35,18 @@
 
 ## 支持的游戏与区服
 
-| 插件 | 游戏 | Collapse 原生区服预设 | App ID | 官方启动器 |
-| ---- | ---- | --------------------- | ------ | ---------- |
-| `Hi3Helper.Plugin.NTE` (`NTE.dll`) | **异环**（Neverness To Everness） | `Mainland China`、`Bilibili` | `1289` | `NTELauncher\NTEGame.exe` |
-| `Hi3Helper.Plugin.NTE` (`NTE.dll`) | **异环**（Neverness To Everness） | `Global` | `3000001` | `NTEGlobal\NTEGlobalGame.exe` |
-| `Hi3Helper.Plugin.NTE` (`NTE.dll`) | **异环**（Neverness To Everness） | `TW/HK/MO` | `2000013` | `NTETW\NTETWGame.exe` |
-| `Hi3Helper.Plugin.P5X` (`P5X.dll`) | **女神异闻录：夜幕魅影**（P5X） | `Mainland China` | `1264` | `P5XLaunch\P5XGame.exe` |
-| `Hi3Helper.Plugin.P5X` (`P5X.dll`) | **女神异闻录：夜幕魅影**（P5X） | `TW/HK/MO` | `2000005` | `P5XGAT\P5XGATGame.exe` |
-| `Hi3Helper.Plugin.P5X` (`P5X.dll`) | **女神异闻录：夜幕魅影**（P5X） | `Korea` | `1000150` | `P5XKOR\P5XKORGame.exe` |
-| `Hi3Helper.Plugin.P5X` (`P5X.dll`) | **女神异闻录：夜幕魅影**（P5X） | `Southeast Asia` | `2000018` | `P5XLaunch\P5XGame.exe` |
-| `Hi3Helper.Plugin.ToF` (`ToF.dll`) | **幻塔**（Tower of Fantasy） | `Mainland China` | `1256` | `WmGpLaunch\WmgpMobileGame.exe` *(x86)* |
-| `Hi3Helper.Plugin.ToF` (`ToF.dll`) | **幻塔**（Tower of Fantasy） | `Global` *（欧美 / 日 / 韩 / 东南亚统一客户端）* | `1000129` | `HottaLaunch\HottaGame.exe` |
-| `Hi3Helper.Plugin.ToF` (`ToF.dll`) | **幻塔**（Tower of Fantasy） | `TW/HK/MO` | `2000003` | `WmGpLaunch\WmgpMobileGame.exe` |
+| 插件                               | 游戏                                 | Collapse 原生区服预设                            | App ID    | 官方启动器                              |
+| :--------------------------------- | :---------------------------------- | :----------------------------------------------- | :-------- | :-------------------------------------- |
+| `Hi3Helper.Plugin.NTE` (`NTE.dll`) | **异环**（Neverness To Everness）    | `Mainland China`、`Bilibili`                     | `1289`    | `NTELauncher\NTEGame.exe`               |
+|                                    |                                     | `Global`                                         | `3000001` | `NTEGlobal\NTEGlobalGame.exe`           |
+|                                    |                                     | `TW/HK/MO`                                       | `2000013` | `NTETW\NTETWGame.exe`                   |
+| `Hi3Helper.Plugin.P5X` (`P5X.dll`) | **女神异闻录：夜幕魅影**（P5X）       | `Mainland China`                                 | `1264`    | `P5XLaunch\P5XGame.exe`                 |
+|                                    |                                     | `TW/HK/MO`                                       | `2000005` | `P5XGAT\P5XGATGame.exe`                 |
+|                                    |                                     | `Korea`                                          | `1000150` | `P5XKOR\P5XKORGame.exe`                 |
+|                                    |                                     | `Southeast Asia`                                 | `2000018` | `P5XLaunch\P5XGame.exe`                 |
+| `Hi3Helper.Plugin.ToF` (`ToF.dll`) | **幻塔**（Tower of Fantasy）         | `Mainland China`                                 | `1256`    | `WmGpLaunch\WmgpMobileGame.exe` *(x86)* |
+|                                    |                                     | `Global` *（欧美 / 日 / 韩 / 东南亚统一客户端）*     | `1000129` | `HottaLaunch\HottaGame.exe`            |
+|                                    |                                     | `TW/HK/MO`                                       | `2000003` | `WmGpLaunch\WmgpMobileGame.exe`         |
 
 《异环》、P5X 与《幻塔》的所有区服均采用与 Collapse 内置游戏一致的多区服切换设计：每个区服各自维护独立的本地客户端目录、插件配置与主页媒体缓存。
 
