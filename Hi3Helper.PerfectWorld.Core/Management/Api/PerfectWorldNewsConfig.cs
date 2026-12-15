@@ -22,10 +22,18 @@ public enum PerfectWorldNewsLayout
     BdNewsShareBox,
 
     /// <summary>
-    ///     Iwplay Taiwan (<c>nte.iwplay.com.tw</c>): separate CMS carousel HTML fragment
-    ///     (<c>CmsBanner/ubanner_A.html</c>) and three per-category news fragments (<c>news/indexS_1..3.html</c>).
+    ///     Iwplay Taiwan (<c>nte.iwplay.com.tw</c> / <c>www.p5x.com.tw</c> / <c>www.hotta.com.tw</c>): separate CMS
+    ///     carousel HTML fragment (<c>CmsBanner/ubanner_A.html</c>) and three per-category news fragments
+    ///     (<c>news/indexS_1..3.html</c>).
     /// </summary>
-    IwplayTaiwan
+    IwplayTaiwan,
+
+    /// <summary>
+    ///     Tower of Fantasy Global (<c>tof.perfectworld.com</c>): localized JS feeds for PC announcements
+    ///     (<c>include/indexGamenewsJson.js</c>), carousel banners (<c>include/indexNewspicJson.js</c>), and regional
+    ///     social media links (<c>js/publicDown.js</c>).
+    /// </summary>
+    TofGlobalJs
 }
 
 /// <summary>
@@ -81,6 +89,12 @@ public sealed class PerfectWorldNewsConfig
     ///     Optional ordered Iwplay Taiwan news HTML fragment URLs mapped to Info, Notice, and Event categories.
     /// </summary>
     public string[]? TaiwanNewsFragmentUrls { get; init; }
+
+    /// <summary>
+    ///     Optional JS document exposing per-locale social media &amp; official links (e.g. ToF Global
+    ///     <c>https://tof.perfectworld.com/js/publicDown.js</c>).
+    /// </summary>
+    public string? SocialJsUrl { get; init; }
 
     /// <summary>Optional <c>Referer</c> header sent with every request (some CDNs require it).</summary>
     public string? Referer { get; init; }

@@ -20,6 +20,7 @@ if "%gameChoice%" == "" (
     echo Please select which game plugin to compile:
     echo   1. NTE ^(Neverness To Everness^)
     echo   2. P5X ^(Persona 5: The Phantom X^)
+    echo   3. ToF ^(Tower of Fantasy^)
     echo.
     set /p gameChoice=Choice^?^> 
 )
@@ -34,10 +35,15 @@ if "%gameChoice%" == "1" (
   set _pluginName=Hi3Helper.Plugin.P5X
   set _gameShort=P5X
   goto :CompileSpeedPreference
+) else if "%gameChoice%" == "3" (
+  echo Selected game plugin: ToF ^(Hi3Helper.Plugin.ToF^)
+  set _pluginName=Hi3Helper.Plugin.ToF
+  set _gameShort=ToF
+  goto :CompileSpeedPreference
 )
 
 cls
-echo Input is not valid! Available choices: 1 or 2
+echo Input is not valid! Available choices: 1, 2 or 3
 set gameArg=
 goto :CompileGamePreference
 

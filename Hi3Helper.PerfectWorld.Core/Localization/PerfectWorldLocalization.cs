@@ -73,6 +73,42 @@ public static class PerfectWorldLocalization
             var l   => l
         };
 
+    /// <summary>Maps a Collapse locale code to the ToF Global PC news JS variable prefix (<c>{prefix}news_dataJson_pc</c>).</summary>
+    public static string ResolveGlobalTofNewsPrefix(string? locale = null) =>
+        ResolveGlobalNteLanguageCode(locale) switch
+        {
+            "zh-cn" or "zh-tw" => "cn",
+            "ja"               => "jp",
+            "ko"               => "kr",
+            "de"               => "de",
+            "fr"               => "fr",
+            _                  => "enus"
+        };
+
+    /// <summary>Maps a Collapse locale code to the ToF Global banner JS variable prefix (<c>{prefix}news_data</c>).</summary>
+    public static string ResolveGlobalTofBannerPrefix(string? locale = null) =>
+        ResolveGlobalNteLanguageCode(locale) switch
+        {
+            "zh-cn" or "zh-tw" => "cn",
+            "ja"               => "jp",
+            "ko"               => "kr",
+            "de"               => "de",
+            "fr"               => "fr",
+            _                  => "eneu"
+        };
+
+    /// <summary>Maps a Collapse locale code to the ToF Global <c>publicDown.js linkdata</c> language key.</summary>
+    public static string ResolveGlobalTofLinkDataLang(string? locale = null) =>
+        ResolveGlobalNteLanguageCode(locale) switch
+        {
+            "zh-cn" or "zh-tw" => "zh",
+            "ja"               => "ja",
+            "ko"               => "ko",
+            "de"               => "de",
+            "fr"               => "fr",
+            _                  => "en"
+        };
+
     public static string Get(string key, string? locale = null)
     {
         PerfectWorldLang lang = ResolveLanguage(locale);
@@ -526,6 +562,56 @@ public static class PerfectWorldLocalization
                 PerfectWorldLang.JaJp => "「ペルソナ5: The Phantom X (P5X)」は ATLUS 公認・Perfect World 配信の都市型ファンタジー RPG です。",
                 PerfectWorldLang.KoKr => "페르소나 5: 더 팬텀 X (P5X)는 ATLUS 공식 라이선스, Perfect World 배급 어반 판타지 RPG입니다.",
                 _                     => "Persona 5: The Phantom X (P5X) is an urban fantasy RPG licensed by ATLUS and published by Perfect World."
+            },
+
+            // ---- Plugin & Region Metadata (ToF / Tower of Fantasy) ----
+            "Tof.PluginName" => lang switch
+            {
+                PerfectWorldLang.ZhCn => "《幻塔》完美世界插件",
+                PerfectWorldLang.ZhTw => "《幻塔》完美世界外掛",
+                PerfectWorldLang.JaJp => "Tower of Fantasy（幻塔）プラグイン",
+                PerfectWorldLang.KoKr => "타워 오브 판타지 (환탑) 플러그인",
+                _                     => "Tower of Fantasy Plugin"
+            },
+            "Tof.PluginDesc" => lang switch
+            {
+                PerfectWorldLang.ZhCn => "Collapse 启动器《幻塔》(Tower of Fantasy) 多区服插件（支持国服 / 国际服[含欧美·日·韩·东南亚] / 台港澳服）。",
+                PerfectWorldLang.ZhTw => "Collapse 啟動器《幻塔》(Tower of Fantasy) 多區服外掛（支援陸服 / 國際服[含歐美·日·韓·東南亞] / 台港澳服）。",
+                PerfectWorldLang.JaJp => "Collapse Launcher 用「Tower of Fantasy（幻塔）」マルチリージョンプラグイン（CN / Global［日・韓・欧米・SEA 統合］/ TW）。",
+                PerfectWorldLang.KoKr => "Collapse Launcher용 타워 오브 판타지(환탑) 멀티 리전 플러그인 (CN / Global[한국·일본·글로벌 통합] / TW).",
+                _                     => "Multi-region Tower of Fantasy (ToF) plugin for Collapse Launcher (CN / Global [EN·JP·KR·SEA] / Taiwan)."
+            },
+            "Tof.ZoneFullName.CN" => lang switch
+            {
+                PerfectWorldLang.ZhCn => "幻塔（中国大陆官服）",
+                PerfectWorldLang.ZhTw => "幻塔（中國大陸官服）",
+                PerfectWorldLang.JaJp => "Tower of Fantasy（中国大陸公式）",
+                PerfectWorldLang.KoKr => "타워 오브 판타지 (중국 본토 공식)",
+                _                     => "Tower of Fantasy (Mainland China)"
+            },
+            "Tof.ZoneFullName.Global" => lang switch
+            {
+                PerfectWorldLang.ZhCn => "幻塔（国际服 · 欧美/日/韩/东南亚）",
+                PerfectWorldLang.ZhTw => "幻塔（國際服 · 歐美/日/韓/東南亞）",
+                PerfectWorldLang.JaJp => "Tower of Fantasy（グローバル統合版 · 日/韓/欧米/SEA）",
+                PerfectWorldLang.KoKr => "타워 오브 판타지 (글로벌 통합 서버 · 한국/일본/글로벌)",
+                _                     => "Tower of Fantasy (Global - EN / JP / KR / SEA)"
+            },
+            "Tof.ZoneFullName.Taiwan" => lang switch
+            {
+                PerfectWorldLang.ZhCn => "幻塔（台港澳服）",
+                PerfectWorldLang.ZhTw => "幻塔（台港澳服）",
+                PerfectWorldLang.JaJp => "Tower of Fantasy（台湾・香港・マカオ版）",
+                PerfectWorldLang.KoKr => "타워 오브 판타지 (대만/홍콩/마카오)",
+                _                     => "Tower of Fantasy (Taiwan / HK / MO)"
+            },
+            "Tof.ZoneDesc" => lang switch
+            {
+                PerfectWorldLang.ZhCn => "《幻塔》(Tower of Fantasy) 是一款由完美世界发行、Hotta Studio 开发的轻科幻开放世界动作 RPG。",
+                PerfectWorldLang.ZhTw => "《幻塔》(Tower of Fantasy) 是一款由完美世界發行、Hotta Studio 開發的輕科幻開放世界動作 RPG。",
+                PerfectWorldLang.JaJp => "「Tower of Fantasy（幻塔）」は Hotta Studio 開発・Perfect World 配信の SF オープンワールド RPG です。",
+                PerfectWorldLang.KoKr => "타워 오브 판타지(환탑)는 Hotta Studio가 개발하고 Perfect World가 배급하는 SF 오픈월드 액션 RPG입니다.",
+                _                     => "Tower of Fantasy (ToF) is a sci-fi open-world action RPG developed by Hotta Studio and published by Perfect World."
             },
 
             // ---- Operational Error Messages ----

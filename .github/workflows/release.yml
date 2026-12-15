@@ -21,6 +21,7 @@ on:
           - all
           - NTE
           - P5X
+          - ToF
         default: all
       version:
         description: 'Plugin version (e.g. 1.0.0)'
@@ -64,9 +65,10 @@ jobs:
         shell: bash
         run: |
           case "${{ github.event.inputs.game }}" in
-            all) echo 'matrix={"game":["NTE","P5X"]}' >> "$GITHUB_OUTPUT" ;;
+            all) echo 'matrix={"game":["NTE","P5X","ToF"]}' >> "$GITHUB_OUTPUT" ;;
             NTE) echo 'matrix={"game":["NTE"]}' >> "$GITHUB_OUTPUT" ;;
             P5X) echo 'matrix={"game":["P5X"]}' >> "$GITHUB_OUTPUT" ;;
+            ToF) echo 'matrix={"game":["ToF"]}' >> "$GITHUB_OUTPUT" ;;
             *) echo "::error::Unknown game '${{ github.event.inputs.game }}'"; exit 1 ;;
           esac
 

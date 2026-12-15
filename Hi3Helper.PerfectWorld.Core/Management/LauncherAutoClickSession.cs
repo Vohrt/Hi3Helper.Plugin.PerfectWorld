@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
@@ -14,33 +15,24 @@ namespace Hi3Helper.PerfectWorld.Core.Management;
 
 /// <summary>
 ///     Drives the vendor Qt launcher's "开始游戏" (Start Game) button programmatically — and optionally cloaks the
-///     official launcher window completely ("Ghost Launcher") — by injecting <c>PwAutoClick.dll</c> into the vendor
-///     launcher process before <c>WinMain</c> executes (<c>CREATE_SUSPENDED</c> + <c>QueueUserAPC(LoadLibraryW)</c>,
-///     with <c>CreateRemoteThread</c> fallback).
+///     official launcher window completely ("Ghost Launcher") — by injecting <c>PwAutoClick.dll</c> (x64) or
+///     <c>PwAutoClick_x86.dll</c> (WOW64 x86, e.g. Tower of Fantasy CN <c>WmgpMobileGame.exe</c>) into the vendor
+///     launcher process before <c>WinMain</c> executes (<c>CREATE_SUSPENDED</c> + <c>QueueUserAPC</c> /
+///     <c>RtlQueueApcWow64Thread</c> with <c>CreateRemoteThread</c> fallback).
 /// </summary>
-/// <remarks>
-///     <para>
-///         Lifecycle: <see cref="TryCreate"/> extracts the embedded DLL and creates four named manual-reset events
-///         (ready, loaded, game-started, reveal) → <see cref="PopulateEnvironment"/> passes the config through
-///         inherited environment variables → <see cref="TryStartSuspendedAndInject"/> starts the launcher suspended,
-///         queues <c>LoadLibraryW</c> on the main thread so hooks install before <c>WinMain</c>, resumes the thread,
-///         and verifies load → <see cref="SignalReady"/> triggers the Qt button slot once the launcher log reaches the
-///         ready marker → <see cref="SignalGameStarted"/> exempts post-launch in-game <c>QGameCoverWnd</c> overlays
-///         once the real game client appears → <see cref="SignalReveal"/> immediately uncloaks and foregrounds the
-///         launcher if a conflict/download/error dialog or timeout occurs → <see cref="Dispose"/> closes all event
-///         handles.
-///     </para>
-///     <para>
-///         Injection requires the host (Collapse) to be elevated, which it already must be to start the
-///         force-elevated vendor launcher without UAC elevation fallback. If anything here fails the launch still
-///         proceeds cleanly.
-///     </para>
-/// </remarks>
 internal sealed partial class LauncherAutoClickSession : IDisposable
 {
-    private const string ResourceName = "PwAutoClick.dll";
+    private const string ResourceNameX64 = "PwAutoClick.dll";
+    private const string ResourceNameX86 = "PwAutoClick_x86.dll";
+
+    private const ushort ImageFileMachineI386  = 0x014C;
+    private const ushort ImageFileMachineAmd64 = 0x8664;
+
+    private static uint  s_wow64LoadLibraryWRva;
+    private static nuint s_wow64Kernel32Base;
 
     private readonly string _dllPath;
+    private readonly bool _isTargetX86;
     private readonly string _eventName;
     private readonly string _loadedEventName;
     private readonly string _gameStartedEventName;
@@ -60,6 +52,7 @@ internal sealed partial class LauncherAutoClickSession : IDisposable
 
     private LauncherAutoClickSession(
         string dllPath,
+        bool isTargetX86,
         string eventName,
         string loadedEventName,
         string gameStartedEventName,
@@ -73,6 +66,7 @@ internal sealed partial class LauncherAutoClickSession : IDisposable
         PerfectWorldGameConfig config)
     {
         _dllPath = dllPath;
+        _isTargetX86 = isTargetX86;
         _eventName = eventName;
         _loadedEventName = loadedEventName;
         _gameStartedEventName = gameStartedEventName;
@@ -96,10 +90,14 @@ internal sealed partial class LauncherAutoClickSession : IDisposable
     public bool IsRevealSignalled => Volatile.Read(ref _revealSignalled) != 0;
 
     /// <summary>
-    ///     Prepares an auto-click / Ghost Launcher session: extracts the helper DLL to a per-user temp location and
-    ///     creates the named manual-reset lifecycle events.
+    ///     Prepares an auto-click / Ghost Launcher session: detects whether <paramref name="targetExecutablePath"/> is
+    ///     x64 or WOW64 x86, extracts the matching embedded helper DLL, and creates the named lifecycle events.
     /// </summary>
-    public static bool TryCreate(PerfectWorldGameConfig config, bool cloakLauncher, out LauncherAutoClickSession? session)
+    public static bool TryCreate(
+        PerfectWorldGameConfig config,
+        string targetExecutablePath,
+        bool cloakLauncher,
+        out LauncherAutoClickSession? session)
     {
         session = null;
         nint readyHandle = nint.Zero;
@@ -108,10 +106,18 @@ internal sealed partial class LauncherAutoClickSession : IDisposable
         nint revealHandle = nint.Zero;
         try
         {
+            if (!TryDetectTargetIsX86(targetExecutablePath, out bool isTargetX86))
+            {
+                SharedStatic.InstanceLogger?.LogWarning(
+                    "[PWAutoClick] Unsupported or unreadable PE header for '{Exe}'; auto-click disabled.",
+                    targetExecutablePath);
+                return false;
+            }
+
             var baseDir = Path.Combine(Path.GetTempPath(), "CollapsePwPlugin");
             Directory.CreateDirectory(baseDir);
 
-            var dllPath = ExtractDll(baseDir);
+            var dllPath = ExtractDll(baseDir, isTargetX86);
             if (dllPath is null) return false;
 
             var logPath = Path.Combine(baseDir, "PwAutoClick.log");
@@ -141,6 +147,7 @@ internal sealed partial class LauncherAutoClickSession : IDisposable
 
             session = new LauncherAutoClickSession(
                 dllPath,
+                isTargetX86,
                 eventName,
                 loadedEventName,
                 gameEventName,
@@ -183,15 +190,10 @@ internal sealed partial class LauncherAutoClickSession : IDisposable
 
     /// <summary>
     ///     Creates the launcher process suspended (<c>CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT</c>), queues
-    ///     <c>LoadLibraryW(_dllPath)</c> via <c>QueueUserAPC</c> on the initial thread so hooks install synchronously
-    ///     in <c>NtTestAlert()</c> before <c>WinMain</c> runs, resumes the thread, and confirms DLL load (falling back
-    ///     to <c>CreateRemoteThread</c> if the APC does not signal within 1500 ms).
+    ///     <c>LoadLibraryW(_dllPath)</c> via <c>QueueUserAPC</c> (x64) or <c>RtlQueueApcWow64Thread</c> (WOW64 x86) on
+    ///     the initial thread so hooks install synchronously in <c>NtTestAlert()</c> before <c>WinMain</c> runs,
+    ///     resumes the thread, and confirms DLL load (falling back to <c>CreateRemoteThread</c> if needed).
     /// </summary>
-    /// <returns>
-    ///     <see langword="true"/> if the child process was successfully created and resumed (even if DLL injection
-    ///     failed, in which case <paramref name="injected"/> is <see langword="false"/>); <see langword="false"/> if
-    ///     <c>CreateProcessW</c> itself failed and no process was created.
-    /// </returns>
     public unsafe bool TryStartSuspendedAndInject(
         ProcessStartInfo startInfo,
         [NotNullWhen(true)] out Process? process,
@@ -203,6 +205,10 @@ internal sealed partial class LauncherAutoClickSession : IDisposable
 
         string exePath = startInfo.FileName;
         if (string.IsNullOrWhiteSpace(exePath)) return false;
+
+        // Pre-resolve LoadLibraryW before creating the suspended child (for WOW64 x86 targets this caches the
+        // KnownDlls32\kernel32.dll base + LoadLibraryW RVA before the suspended child even starts).
+        nint preMainLoadLibrary = ResolveLoadLibraryWForTarget(nint.Zero);
 
         string fullCmdLine = string.IsNullOrWhiteSpace(startInfo.Arguments)
             ? $"\"{exePath}\""
@@ -253,12 +259,7 @@ internal sealed partial class LauncherAutoClickSession : IDisposable
         uint pid = pi.dwProcessId;
         try
         {
-            var kernel32 = NativeMethods.GetModuleHandleW("kernel32.dll");
-            var loadLibrary = kernel32 == nint.Zero
-                ? nint.Zero
-                : NativeMethods.GetProcAddress(kernel32, "LoadLibraryW");
-
-            if (loadLibrary != nint.Zero)
+            if (preMainLoadLibrary != nint.Zero)
             {
                 var pathBytes = Encoding.Unicode.GetBytes(_dllPath + '\0');
                 var remoteMem = NativeMethods.VirtualAllocEx(
@@ -270,17 +271,36 @@ internal sealed partial class LauncherAutoClickSession : IDisposable
                 {
                     if (NativeMethods.WriteProcessMemory(pi.hProcess, remoteMem, pathBytes, (nuint)pathBytes.Length, out _))
                     {
-                        uint qrc = NativeMethods.QueueUserAPC(loadLibrary, pi.hThread, (nuint)remoteMem);
-                        if (qrc != 0)
+                        if (_isTargetX86)
                         {
-                            apcQueued = true;
+                            int ntStatus = NativeMethods.RtlQueueApcWow64Thread(
+                                pi.hThread, preMainLoadLibrary, remoteMem, nint.Zero, nint.Zero);
+                            if (ntStatus >= 0)
+                            {
+                                apcQueued = true;
+                            }
+                            else
+                            {
+                                SharedStatic.InstanceLogger?.LogWarning(
+                                    "[PWAutoClick] RtlQueueApcWow64Thread failed for WOW64 pid {Pid} (NTSTATUS 0x{Status:X8}); will fall back to CreateRemoteThread.",
+                                    pid, ntStatus);
+                                NativeMethods.VirtualFreeEx(pi.hProcess, remoteMem, nuint.Zero, NativeMethods.MEM_RELEASE);
+                            }
                         }
                         else
                         {
-                            SharedStatic.InstanceLogger?.LogWarning(
-                                "[PWAutoClick] QueueUserAPC failed for pid {Pid} (err {Err}); will fall back to CreateRemoteThread.",
-                                pid, Marshal.GetLastPInvokeError());
-                            NativeMethods.VirtualFreeEx(pi.hProcess, remoteMem, nuint.Zero, NativeMethods.MEM_RELEASE);
+                            uint qrc = NativeMethods.QueueUserAPC(preMainLoadLibrary, pi.hThread, (nuint)remoteMem);
+                            if (qrc != 0)
+                            {
+                                apcQueued = true;
+                            }
+                            else
+                            {
+                                SharedStatic.InstanceLogger?.LogWarning(
+                                    "[PWAutoClick] QueueUserAPC failed for pid {Pid} (err {Err}); will fall back to CreateRemoteThread.",
+                                    pid, Marshal.GetLastPInvokeError());
+                                NativeMethods.VirtualFreeEx(pi.hProcess, remoteMem, nuint.Zero, NativeMethods.MEM_RELEASE);
+                            }
                         }
                     }
                     else
@@ -309,8 +329,8 @@ internal sealed partial class LauncherAutoClickSession : IDisposable
                 {
                     injected = true;
                     SharedStatic.InstanceLogger?.LogInformation(
-                        "[PWAutoClick] Pre-main APC injection confirmed for pid {Pid} (cloak={Cloak}). Log: {Log}",
-                        pid, CloakLauncher, _logPath);
+                        "[PWAutoClick] Pre-main {Arch} APC injection confirmed for pid {Pid} (cloak={Cloak}). Log: {Log}",
+                        _isTargetX86 ? "WOW64-x86" : "x64", pid, CloakLauncher, _logPath);
                 }
                 else
                 {
@@ -331,7 +351,6 @@ internal sealed partial class LauncherAutoClickSession : IDisposable
             }
             catch (ArgumentException)
             {
-                // Process already exited instantaneously; still report failure to wrap so caller can handle cleanly.
                 SharedStatic.InstanceLogger?.LogWarning(
                     "[PWAutoClick] Process pid {Pid} exited immediately after resume.", pid);
                 return false;
@@ -361,7 +380,7 @@ internal sealed partial class LauncherAutoClickSession : IDisposable
     }
 
     /// <summary>
-    ///     Loads <c>PwAutoClick.dll</c> into an already-running launcher via <c>CreateRemoteThread(LoadLibraryW)</c>.
+    ///     Loads the helper DLL into an already-running launcher via <c>CreateRemoteThread(LoadLibraryW)</c>.
     ///     Used as a fallback if <see cref="TryStartSuspendedAndInject"/> did not confirm APC load.
     /// </summary>
     public bool Inject(int processId)
@@ -382,11 +401,12 @@ internal sealed partial class LauncherAutoClickSession : IDisposable
                 return false;
             }
 
-            var kernel32 = NativeMethods.GetModuleHandleW("kernel32.dll");
-            var loadLibrary = kernel32 == nint.Zero ? nint.Zero : NativeMethods.GetProcAddress(kernel32, "LoadLibraryW");
+            var loadLibrary = ResolveLoadLibraryWForTarget(hProc);
             if (loadLibrary == nint.Zero)
             {
-                SharedStatic.InstanceLogger?.LogWarning("[PWAutoClick] Could not resolve LoadLibraryW.");
+                SharedStatic.InstanceLogger?.LogWarning(
+                    "[PWAutoClick] Could not resolve {Arch} LoadLibraryW for pid {Pid}.",
+                    _isTargetX86 ? "WOW64-x86" : "x64", processId);
                 return false;
             }
 
@@ -508,6 +528,336 @@ internal sealed partial class LauncherAutoClickSession : IDisposable
             NativeMethods.CloseHandle(handle);
     }
 
+    private nint ResolveLoadLibraryWForTarget(nint hRunningTargetProcess)
+    {
+        if (!_isTargetX86)
+        {
+            var kernel32 = NativeMethods.GetModuleHandleW("kernel32.dll");
+            return kernel32 == nint.Zero ? nint.Zero : NativeMethods.GetProcAddress(kernel32, "LoadLibraryW");
+        }
+
+        return ResolveWow64LoadLibraryW(hRunningTargetProcess);
+    }
+
+    private static nint ResolveWow64LoadLibraryW(nint hRunningTargetProcess)
+    {
+        uint rva = Volatile.Read(ref s_wow64LoadLibraryWRva);
+        if (rva == 0)
+        {
+            string sysWow64 = Environment.GetFolderPath(Environment.SpecialFolder.SystemX86);
+            if (string.IsNullOrEmpty(sysWow64)) return nint.Zero;
+
+            string wowKernel32Path = Path.Combine(sysWow64, "kernel32.dll");
+            if (!TryGetPeExportRva(wowKernel32Path, "LoadLibraryW", out rva) || rva == 0)
+                return nint.Zero;
+
+            Volatile.Write(ref s_wow64LoadLibraryWRva, rva);
+        }
+
+        // 1. If a running WOW64 target process handle was supplied (post-resume fallback), inspect it directly
+        //    (polling briefly in case the 32-bit loader is still finishing early initialization).
+        if (hRunningTargetProcess != nint.Zero)
+        {
+            for (int attempt = 0; attempt < 25; attempt++)
+            {
+                if (TryFindWow64ModuleBase(hRunningTargetProcess, "kernel32.dll", out nuint targetBase) && targetBase != 0)
+                {
+                    s_wow64Kernel32Base = targetBase;
+                    return (nint)(targetBase + rva);
+                }
+                Thread.Sleep(10);
+            }
+        }
+
+        // 2. KnownDlls32\kernel32.dll shares a single session-wide base address across all WOW64 processes.
+        if (s_wow64Kernel32Base != 0)
+            return (nint)(s_wow64Kernel32Base + rva);
+
+        // 3. Scan existing WOW64 processes on the machine for kernel32.dll's 32-bit base address.
+        try
+        {
+            foreach (Process proc in Process.GetProcesses())
+            {
+                nint h = nint.Zero;
+                try
+                {
+                    h = NativeMethods.OpenProcess(
+                        NativeMethods.PROCESS_QUERY_INFORMATION | NativeMethods.PROCESS_VM_READ,
+                        false,
+                        (uint)proc.Id);
+                    if (h == nint.Zero) continue;
+                    if (!NativeMethods.IsWow64Process(h, out bool isWow64) || !isWow64) continue;
+                    if (TryFindWow64ModuleBase(h, "kernel32.dll", out nuint existingBase) && existingBase != 0)
+                    {
+                        s_wow64Kernel32Base = existingBase;
+                        return (nint)(existingBase + rva);
+                    }
+                }
+                catch
+                {
+                    // Skip inaccessible processes.
+                }
+                finally
+                {
+                    CloseIfNonZero(h);
+                    proc.Dispose();
+                }
+            }
+        }
+        catch
+        {
+            // Fall through to one-shot SysWOW64 probe.
+        }
+
+        // 4. If zero 32-bit processes are running on the system, briefly spawn SysWOW64\cmd.exe hidden (once per
+        //    host session, ~10 ms) to read KnownDlls32\kernel32.dll's base address cleanly via documented PSAPI.
+        if (TryProbeWow64Kernel32BaseFromHiddenHelper(out nuint probedBase) && probedBase != 0)
+        {
+            s_wow64Kernel32Base = probedBase;
+            return (nint)(probedBase + rva);
+        }
+
+        return nint.Zero;
+    }
+
+    private static unsafe bool TryProbeWow64Kernel32BaseFromHiddenHelper(out nuint kernel32Base)
+    {
+        kernel32Base = 0;
+        string sysWow64 = Environment.GetFolderPath(Environment.SpecialFolder.SystemX86);
+        if (string.IsNullOrEmpty(sysWow64)) return false;
+
+        string helperExe = Path.Combine(sysWow64, "cmd.exe");
+        if (!File.Exists(helperExe)) return false;
+
+        char[] cmdLine = $"\"{helperExe}\" /k\0".ToCharArray();
+        var si = new NativeMethods.STARTUPINFOW
+        {
+            cb = (uint)Marshal.SizeOf<NativeMethods.STARTUPINFOW>()
+        };
+        NativeMethods.PROCESS_INFORMATION pi;
+        bool created;
+        fixed (char* cmdPtr = cmdLine)
+        {
+            created = NativeMethods.CreateProcessW(
+                helperExe,
+                cmdPtr,
+                nint.Zero,
+                nint.Zero,
+                inheritHandles: false,
+                NativeMethods.CREATE_NO_WINDOW,
+                null,
+                sysWow64,
+                ref si,
+                out pi);
+        }
+
+        if (!created) return false;
+        try
+        {
+            for (int i = 0; i < 40; i++)
+            {
+                Thread.Sleep(5);
+                if (TryFindWow64ModuleBase(pi.hProcess, "kernel32.dll", out kernel32Base) && kernel32Base != 0)
+                    return true;
+            }
+            return false;
+        }
+        finally
+        {
+            NativeMethods.TerminateProcess(pi.hProcess, 0);
+            NativeMethods.WaitForSingleObject(pi.hProcess, 100);
+            CloseIfNonZero(pi.hThread);
+            CloseIfNonZero(pi.hProcess);
+        }
+    }
+
+    private static unsafe bool TryFindWow64ModuleBase(nint hProcess, string targetModuleName, out nuint moduleBase)
+    {
+        moduleBase = 0;
+        Span<nint> modules = stackalloc nint[256];
+        uint cb = (uint)(modules.Length * nint.Size);
+        fixed (nint* modPtr = modules)
+        {
+            if (!NativeMethods.K32EnumProcessModulesEx(
+                    hProcess, modPtr, cb, out uint cbNeeded, NativeMethods.LIST_MODULES_32BIT) ||
+                cbNeeded == 0)
+            {
+                return false;
+            }
+
+            int count = Math.Min(modules.Length, (int)(cbNeeded / (uint)nint.Size));
+            Span<char> nameBuf = stackalloc char[128];
+            fixed (char* namePtr = nameBuf)
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    nint hMod = modules[i];
+                    if (hMod == nint.Zero) continue;
+                    uint len = NativeMethods.K32GetModuleBaseNameW(hProcess, hMod, namePtr, (uint)nameBuf.Length);
+                    if (len == 0 || len >= nameBuf.Length) continue;
+
+                    ReadOnlySpan<char> modName = nameBuf[..(int)len];
+                    if (modName.Equals(targetModuleName.AsSpan(), StringComparison.OrdinalIgnoreCase))
+                    {
+                        moduleBase = (nuint)hMod;
+                        return true;
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
+
+    internal static bool TryDetectTargetIsX86(string exePath, out bool isX86)
+    {
+        isX86 = false;
+        if (string.IsNullOrWhiteSpace(exePath) || !File.Exists(exePath)) return false;
+
+        try
+        {
+            using var fs = new FileStream(exePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            if (fs.Length < 0x40) return false;
+
+            Span<byte> hdr = stackalloc byte[0x40];
+            fs.ReadExactly(hdr);
+            if (BinaryPrimitives.ReadUInt16LittleEndian(hdr[..2]) != 0x5A4D) return false;
+
+            int peOffset = BinaryPrimitives.ReadInt32LittleEndian(hdr.Slice(0x3C, 4));
+            if (peOffset < 0x40 || peOffset + 6 > fs.Length) return false;
+
+            fs.Position = peOffset;
+            Span<byte> peHdr = stackalloc byte[6];
+            fs.ReadExactly(peHdr);
+            if (BinaryPrimitives.ReadUInt32LittleEndian(peHdr[..4]) != 0x00004550) return false;
+
+            ushort machine = BinaryPrimitives.ReadUInt16LittleEndian(peHdr.Slice(4, 2));
+            if (machine == ImageFileMachineI386)
+            {
+                isX86 = true;
+                return true;
+            }
+            if (machine == ImageFileMachineAmd64)
+            {
+                isX86 = false;
+                return true;
+            }
+            return false;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    internal static bool TryGetPeExportRva(string dllPath, string exportName, out uint exportRva)
+    {
+        exportRva = 0;
+        if (!File.Exists(dllPath)) return false;
+
+        try
+        {
+            byte[] pe = File.ReadAllBytes(dllPath);
+            if (pe.Length < 0x100 || BinaryPrimitives.ReadUInt16LittleEndian(pe.AsSpan(0, 2)) != 0x5A4D)
+                return false;
+
+            int ntOff = BinaryPrimitives.ReadInt32LittleEndian(pe.AsSpan(0x3C, 4));
+            if (ntOff < 0x40 || ntOff + 24 + 96 + 8 > pe.Length) return false;
+            if (BinaryPrimitives.ReadUInt32LittleEndian(pe.AsSpan(ntOff, 4)) != 0x00004550) return false;
+
+            ushort numSections = BinaryPrimitives.ReadUInt16LittleEndian(pe.AsSpan(ntOff + 6, 2));
+            ushort optSize     = BinaryPrimitives.ReadUInt16LittleEndian(pe.AsSpan(ntOff + 20, 2));
+            ushort optMagic    = BinaryPrimitives.ReadUInt16LittleEndian(pe.AsSpan(ntOff + 24, 2));
+
+            int dataDirOff = optMagic switch
+            {
+                0x010B => ntOff + 24 + 96,
+                0x020B => ntOff + 24 + 112,
+                _      => -1
+            };
+            if (dataDirOff < 0 || dataDirOff + 8 > pe.Length) return false;
+
+            uint expDirRva  = BinaryPrimitives.ReadUInt32LittleEndian(pe.AsSpan(dataDirOff, 4));
+            uint expDirSize = BinaryPrimitives.ReadUInt32LittleEndian(pe.AsSpan(dataDirOff + 4, 4));
+            if (expDirRva == 0 || expDirSize == 0) return false;
+
+            int secTableOff = ntOff + 24 + optSize;
+            if (secTableOff + numSections * 40 > pe.Length) return false;
+
+            int RvaToOffset(uint rva)
+            {
+                for (int s = 0; s < numSections; s++)
+                {
+                    int so = secTableOff + s * 40;
+                    uint virtSize = BinaryPrimitives.ReadUInt32LittleEndian(pe.AsSpan(so + 8, 4));
+                    uint virtAddr = BinaryPrimitives.ReadUInt32LittleEndian(pe.AsSpan(so + 12, 4));
+                    uint rawSize  = BinaryPrimitives.ReadUInt32LittleEndian(pe.AsSpan(so + 16, 4));
+                    uint rawPtr   = BinaryPrimitives.ReadUInt32LittleEndian(pe.AsSpan(so + 20, 4));
+                    uint span = Math.Max(virtSize, rawSize);
+                    if (rva >= virtAddr && rva < virtAddr + span)
+                    {
+                        uint delta = rva - virtAddr;
+                        if (delta >= rawSize) return -1;
+                        long fileOff = (long)rawPtr + delta;
+                        return fileOff <= pe.Length ? (int)fileOff : -1;
+                    }
+                }
+                return -1;
+            }
+
+            int expOff = RvaToOffset(expDirRva);
+            if (expOff < 0 || expOff + 40 > pe.Length) return false;
+
+            uint numFuncs  = BinaryPrimitives.ReadUInt32LittleEndian(pe.AsSpan(expOff + 20, 4));
+            uint numNames  = BinaryPrimitives.ReadUInt32LittleEndian(pe.AsSpan(expOff + 24, 4));
+            uint funcsRva  = BinaryPrimitives.ReadUInt32LittleEndian(pe.AsSpan(expOff + 28, 4));
+            uint namesRva  = BinaryPrimitives.ReadUInt32LittleEndian(pe.AsSpan(expOff + 32, 4));
+            uint ordsRva   = BinaryPrimitives.ReadUInt32LittleEndian(pe.AsSpan(expOff + 36, 4));
+
+            int funcsOff = RvaToOffset(funcsRva);
+            int namesOff = RvaToOffset(namesRva);
+            int ordsOff  = RvaToOffset(ordsRva);
+            if (funcsOff < 0 || namesOff < 0 || ordsOff < 0) return false;
+
+            byte[] targetAscii = Encoding.ASCII.GetBytes(exportName);
+            for (uint i = 0; i < numNames; i++)
+            {
+                int nameEntryOff = namesOff + (int)(i * 4);
+                if (nameEntryOff + 4 > pe.Length) break;
+
+                uint nameRva = BinaryPrimitives.ReadUInt32LittleEndian(pe.AsSpan(nameEntryOff, 4));
+                int nameStrOff = RvaToOffset(nameRva);
+                if (nameStrOff < 0 || nameStrOff + targetAscii.Length + 1 > pe.Length) continue;
+
+                if (pe.AsSpan(nameStrOff, targetAscii.Length).SequenceEqual(targetAscii) &&
+                    pe[nameStrOff + targetAscii.Length] == 0)
+                {
+                    int ordOff = ordsOff + (int)(i * 2);
+                    if (ordOff + 2 > pe.Length) return false;
+
+                    ushort funcIndex = BinaryPrimitives.ReadUInt16LittleEndian(pe.AsSpan(ordOff, 2));
+                    if (funcIndex >= numFuncs) return false;
+
+                    int fnEntryOff = funcsOff + funcIndex * 4;
+                    if (fnEntryOff + 4 > pe.Length) return false;
+
+                    uint fnRva = BinaryPrimitives.ReadUInt32LittleEndian(pe.AsSpan(fnEntryOff, 4));
+                    // Reject export forwarders (which point back inside the export directory string table).
+                    if (fnRva >= expDirRva && fnRva < expDirRva + expDirSize) return false;
+
+                    exportRva = fnRva;
+                    return true;
+                }
+            }
+
+            return false;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     /// <summary>
     ///     Builds a Win32 Unicode environment block (<c>Key=Value\0...KeyN=ValueN\0\0</c>), sorted case-insensitively
     ///     as required by <c>CreateProcessW(..., CREATE_UNICODE_ENVIRONMENT, ...)</c>.
@@ -539,18 +889,21 @@ internal sealed partial class LauncherAutoClickSession : IDisposable
     }
 
     /// <summary>
-    ///     Writes the embedded helper DLL to <paramref name="baseDir"/> under a content-hashed name so distinct
-    ///     builds never collide and a copy already loaded by a previous launch is never overwritten.
+    ///     Writes the architecture-matched embedded helper DLL to <paramref name="baseDir"/> under a content-hashed
+    ///     name so distinct builds never collide and a copy already loaded by a previous launch is never overwritten.
     /// </summary>
-    private static string? ExtractDll(string baseDir)
+    private static string? ExtractDll(string baseDir, bool isTargetX86)
     {
+        string resName = isTargetX86 ? ResourceNameX86 : ResourceNameX64;
+        string prefix  = isTargetX86 ? "PwAutoClick_x86_" : "PwAutoClick_";
+
         var assembly = typeof(LauncherAutoClickSession).Assembly;
-        using var resource = assembly.GetManifestResourceStream(ResourceName);
+        using var resource = assembly.GetManifestResourceStream(resName);
         if (resource is null)
         {
             SharedStatic.InstanceLogger?.LogWarning(
                 "[PWAutoClick] Embedded resource '{Res}' not found; auto-click unavailable (native DLL not built?).",
-                ResourceName);
+                resName);
             return null;
         }
 
@@ -559,7 +912,7 @@ internal sealed partial class LauncherAutoClickSession : IDisposable
         var bytes = buffer.ToArray();
 
         var hash = Convert.ToHexString(SHA256.HashData(bytes))[..16].ToLowerInvariant();
-        var dllPath = Path.Combine(baseDir, $"PwAutoClick_{hash}.dll");
+        var dllPath = Path.Combine(baseDir, $"{prefix}{hash}.dll");
 
         if (!File.Exists(dllPath) || new FileInfo(dllPath).Length != bytes.Length)
         {
@@ -589,9 +942,15 @@ internal sealed partial class LauncherAutoClickSession : IDisposable
 
         internal const uint CREATE_SUSPENDED = 0x00000004;
         internal const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
+        internal const uint CREATE_NO_WINDOW = 0x08000000;
+
+        internal const uint PROCESS_VM_READ = 0x0010;
+        internal const uint PROCESS_QUERY_INFORMATION = 0x0400;
 
         // PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ
         internal const uint ProcessInjectAccess = 0x0002 | 0x0400 | 0x0008 | 0x0020 | 0x0010;
+
+        internal const uint LIST_MODULES_32BIT = 0x01;
 
         [StructLayout(LayoutKind.Sequential)]
         internal struct STARTUPINFOW
@@ -642,6 +1001,34 @@ internal sealed partial class LauncherAutoClickSession : IDisposable
         [LibraryImport("kernel32.dll", SetLastError = true)]
         internal static partial uint QueueUserAPC(nint pfnAPC, nint hThread, nuint dwData);
 
+        [LibraryImport("ntdll.dll")]
+        internal static partial int RtlQueueApcWow64Thread(
+            nint threadHandle,
+            nint apcRoutine,
+            nint apcRoutineContext,
+            nint apcStatusBlock,
+            nint apcReserved);
+
+        [LibraryImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static partial bool IsWow64Process(nint hProcess, [MarshalAs(UnmanagedType.Bool)] out bool wow64Process);
+
+        [LibraryImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static unsafe partial bool K32EnumProcessModulesEx(
+            nint hProcess,
+            nint* lphModule,
+            uint cb,
+            out uint lpcbNeeded,
+            uint dwFilterFlag);
+
+        [LibraryImport("kernel32.dll", SetLastError = true)]
+        internal static unsafe partial uint K32GetModuleBaseNameW(
+            nint hProcess,
+            nint hModule,
+            char* lpBaseName,
+            uint nSize);
+
         [LibraryImport("kernel32.dll", SetLastError = true)]
         internal static partial uint ResumeThread(nint hThread);
 
@@ -652,6 +1039,10 @@ internal sealed partial class LauncherAutoClickSession : IDisposable
         [LibraryImport("kernel32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         internal static partial bool CloseHandle(nint handle);
+
+        [LibraryImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static partial bool TerminateProcess(nint hProcess, uint uExitCode);
 
         [LibraryImport("kernel32.dll", SetLastError = true)]
         internal static partial nint VirtualAllocEx(nint process, nint address, nuint size, uint allocationType,

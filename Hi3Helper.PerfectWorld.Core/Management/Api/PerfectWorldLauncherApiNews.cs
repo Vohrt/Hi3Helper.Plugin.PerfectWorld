@@ -13,6 +13,7 @@ using Hi3Helper.Plugin.Core;
 using Hi3Helper.Plugin.Core.Management;
 using Hi3Helper.Plugin.Core.Management.Api;
 using Hi3Helper.Plugin.Core.Utility;
+using Hi3Helper.PerfectWorld.Core.Localization;
 using Hi3Helper.PerfectWorld.Core.Utils;
 using Microsoft.Extensions.Logging;
 
@@ -94,6 +95,15 @@ public partial class PerfectWorldLauncherApiNews : LauncherApiNewsBase
             await InitTaiwanAsync(newsPageUrl, token).ConfigureAwait(false);
             SharedStatic.InstanceLogger.LogInformation(
                 "[PerfectWorldNews] Parsed (IwplayTaiwan) News={News}, Carousel={Carousel}, Social={Social}",
+                _newsItems.Count, _carouselItems.Count, _socialItems.Count);
+            return 0;
+        }
+
+        if (_config.Layout == PerfectWorldNewsLayout.TofGlobalJs)
+        {
+            await InitTofGlobalJsAsync(newsPageUrl, token).ConfigureAwait(false);
+            SharedStatic.InstanceLogger.LogInformation(
+                "[PerfectWorldNews] Parsed (TofGlobalJs) News={News}, Carousel={Carousel}, Social={Social}",
                 _newsItems.Count, _carouselItems.Count, _socialItems.Count);
             return 0;
         }
@@ -225,6 +235,10 @@ public partial class PerfectWorldLauncherApiNews : LauncherApiNewsBase
                 {
                     _socialItems = ParseSocialShareBoxTw(pageHtml, launcherPageUrl);
                 }
+                if (_socialItems.Count == 0)
+                {
+                    _socialItems = ParseSocialShareBox(pageHtml, launcherPageUrl);
+                }
             }
             catch (OperationCanceledException)
             {
@@ -326,21 +340,25 @@ public partial class PerfectWorldLauncherApiNews : LauncherApiNewsBase
             : ParseNewsNewsCont(html);
     }
 
-    // 异环 / NTE: three separate <div class="news-cont"><ul> blocks (Info / Notice / Event).
+    // 异环 / NTE & 幻塔 / ToF CN: three separate <div class="news-cont"> or <div class="news_cont"> blocks.
     private List<NewsItem> ParseNewsNewsCont(string html)
     {
         var items = new List<NewsItem>();
+        var urlIndex = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+        List<LauncherNewsEntryType> tabTypes = ParseHeaderTabTypes(NewsTabListRegex().Match(html));
 
         MatchCollection blocks = NewsContRegex().Matches(html);
         for (int b = 0; b < blocks.Count; b++)
         {
-            // Blocks are rendered in a fixed order: 新闻 (Info) / 公告 (Notice) / 活动 (Event).
-            LauncherNewsEntryType type = b switch
-            {
-                0 => LauncherNewsEntryType.Info,
-                1 => LauncherNewsEntryType.Notice,
-                _ => LauncherNewsEntryType.Event
-            };
+            LauncherNewsEntryType type = b < tabTypes.Count
+                ? tabTypes[b]
+                : b switch
+                {
+                    0 => LauncherNewsEntryType.Info,
+                    1 => LauncherNewsEntryType.Notice,
+                    _ => LauncherNewsEntryType.Event
+                };
 
             foreach (Match li in GenericLiRegex().Matches(blocks[b].Groups[1].Value))
             {
@@ -352,9 +370,32 @@ public partial class PerfectWorldLauncherApiNews : LauncherApiNewsBase
                 if (string.IsNullOrEmpty(title)) continue;
 
                 string href = WebUtility.HtmlDecode(linkMatch.Groups[1].Value).Trim();
+                string fullUrl = AbsolutizeUrl(href);
+
                 MatchCollection spans = GenericSpanRegex().Matches(body);
                 string date = spans.Count > 0 ? CleanHtmlText(spans[^1].Groups[1].Value) : string.Empty;
-                items.Add(new NewsItem(title, AbsolutizeUrl(href), date, type));
+                if (string.IsNullOrEmpty(date))
+                {
+                    int afterAnchor = linkMatch.Index + linkMatch.Length;
+                    if (afterAnchor < body.Length)
+                    {
+                        Match trailingDate = TrailingDateRegex().Match(body[afterAnchor..]);
+                        if (trailingDate.Success)
+                            date = trailingDate.Groups[1].Value.Trim();
+                    }
+                }
+
+                // Some pages (e.g. ToF CN) have an "All/最新" tab first followed by "新闻" and "公告".
+                // Deduplicate by URL while upgrading generic Info to a more specific Notice/Event badge.
+                if (urlIndex.TryGetValue(fullUrl, out int existingIdx))
+                {
+                    if (items[existingIdx].Type == LauncherNewsEntryType.Info && type != LauncherNewsEntryType.Info)
+                        items[existingIdx] = items[existingIdx] with { Type = type };
+                    continue;
+                }
+
+                urlIndex[fullUrl] = items.Count;
+                items.Add(new NewsItem(title, fullUrl, date, type));
             }
         }
 
@@ -406,10 +447,12 @@ public partial class PerfectWorldLauncherApiNews : LauncherApiNewsBase
         return items;
     }
 
-    private static List<LauncherNewsEntryType> ParseBdNewsHeaderTypes(string html)
+    private static List<LauncherNewsEntryType> ParseBdNewsHeaderTypes(string html) =>
+        ParseHeaderTabTypes(BdNewsHdRegex().Match(html));
+
+    private static List<LauncherNewsEntryType> ParseHeaderTabTypes(Match hdMatch)
     {
         var types = new List<LauncherNewsEntryType>(3);
-        Match hdMatch = BdNewsHdRegex().Match(html);
         if (!hdMatch.Success)
         {
             return types;
@@ -458,9 +501,298 @@ public partial class PerfectWorldLauncherApiNews : LauncherApiNewsBase
 
     private List<SocialItem> ParseSocial(string html, string? pageUrl = null)
     {
-        return _config.Layout == PerfectWorldNewsLayout.BdNewsShareBox
-            ? ParseSocialShareBox(html, pageUrl)
-            : ParseSocialEwmList(html, pageUrl);
+        if (_config.Layout == PerfectWorldNewsLayout.BdNewsShareBox)
+            return ParseSocialShareBox(html, pageUrl);
+
+        List<SocialItem> items = ParseSocialEwmList(html, pageUrl);
+        if (items.Count == 0)
+            items = ParseSocialNavBar(html, pageUrl);
+        return items;
+    }
+
+    private List<SocialItem> ParseSocialNavBar(string html, string? pageUrl)
+    {
+        var items = new List<SocialItem>();
+        Match nav = NavBarRegex().Match(html);
+        if (!nav.Success) return items;
+
+        foreach (Match anchor in GenericAnchorRegex().Matches(nav.Groups[1].Value))
+        {
+            string label = CleanHtmlText(anchor.Groups[2].Value);
+            string? click = NormalizeHttpOrRelativeUrl(WebUtility.HtmlDecode(anchor.Groups[1].Value).Trim(), pageUrl);
+            if (string.IsNullOrEmpty(click)) continue;
+
+            if (label.Contains("官网", StringComparison.Ordinal) ||
+                label.Contains("官方网", StringComparison.Ordinal) ||
+                items.Count == 0)
+            {
+                items.Add(new SocialItem("home", click, null, label));
+                break;
+            }
+        }
+
+        return items;
+    }
+
+    private async Task InitTofGlobalJsAsync(string newsJsUrl, CancellationToken token)
+    {
+        string? locale = SharedStatic.PluginLocaleCode;
+
+        if (!string.IsNullOrEmpty(newsJsUrl))
+        {
+            try
+            {
+                string newsJs = await ApiResponseHttpClient.GetStringAsync(newsJsUrl, token).ConfigureAwait(false);
+                string preferredPrefix = PerfectWorldLocalization.ResolveGlobalTofNewsPrefix(locale);
+                _newsItems = ParseTofGlobalNewsJs(newsJs, preferredPrefix);
+                if (_newsItems.Count == 0 && preferredPrefix != "enus")
+                    _newsItems = ParseTofGlobalNewsJs(newsJs, "enus");
+                if (_newsItems.Count == 0)
+                    _newsItems = ParseTofGlobalNewsJs(newsJs, "eneu");
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                SharedStatic.InstanceLogger.LogWarning("[PerfectWorldNews] Failed to fetch/parse ToF Global news JS: {Msg}",
+                    ex.Message);
+            }
+        }
+
+        if (!string.IsNullOrEmpty(_config.BannerJsUrl))
+        {
+            try
+            {
+                string bannerJs = await ApiResponseHttpClient.GetStringAsync(_config.BannerJsUrl, token).ConfigureAwait(false);
+                string preferredBanner = PerfectWorldLocalization.ResolveGlobalTofBannerPrefix(locale);
+                _carouselItems = ParseTofGlobalBannerJs(bannerJs, preferredBanner);
+                if (_carouselItems.Count == 0 && preferredBanner != "eneu")
+                    _carouselItems = ParseTofGlobalBannerJs(bannerJs, "eneu");
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                SharedStatic.InstanceLogger.LogWarning("[PerfectWorldNews] Failed to fetch/parse ToF Global banner JS: {Msg}",
+                    ex.Message);
+            }
+        }
+
+        if (!string.IsNullOrEmpty(_config.SocialJsUrl))
+        {
+            try
+            {
+                string socialJs = await ApiResponseHttpClient.GetStringAsync(_config.SocialJsUrl, token).ConfigureAwait(false);
+                string preferredLang = PerfectWorldLocalization.ResolveGlobalTofLinkDataLang(locale);
+                _socialItems = ParseTofGlobalSocialJs(socialJs, preferredLang);
+                if (_socialItems.Count == 0 && preferredLang != "en")
+                    _socialItems = ParseTofGlobalSocialJs(socialJs, "en");
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                SharedStatic.InstanceLogger.LogWarning("[PerfectWorldNews] Failed to fetch/parse ToF Global social JS: {Msg}",
+                    ex.Message);
+            }
+        }
+    }
+
+    private List<NewsItem> ParseTofGlobalNewsJs(string script, string prefix)
+    {
+        var items = new List<NewsItem>();
+        string? arraySlice = ExtractJsAssignedArray(script, prefix + "news_dataJson_pc");
+        if (string.IsNullOrEmpty(arraySlice)) return items;
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (Match entry in JsSimpleObjectRegex().Matches(arraySlice))
+        {
+            string obj = entry.Groups[1].Value;
+            string? title = TryExtractJsDoubleQuotedField(obj, "title");
+            string? rawUrl = TryExtractJsDoubleQuotedField(obj, "url");
+            if (string.IsNullOrWhiteSpace(title) || string.IsNullOrWhiteSpace(rawUrl))
+                continue;
+
+            string fullUrl = AbsolutizeUrl(rawUrl.Trim());
+            if (!seen.Add(fullUrl)) continue;
+
+            string date = TryExtractJsDoubleQuotedField(obj, "time")?.Trim() ?? string.Empty;
+            Match ymd = UrlYyyyMmDdRegex().Match(rawUrl);
+            if (ymd.Success)
+                date = $"{ymd.Groups[1].Value}/{ymd.Groups[2].Value}/{ymd.Groups[3].Value}";
+
+            LauncherNewsEntryType type = rawUrl.Contains("/notice/", StringComparison.OrdinalIgnoreCase)
+                ? LauncherNewsEntryType.Notice
+                : rawUrl.Contains("/event/", StringComparison.OrdinalIgnoreCase)
+                    ? LauncherNewsEntryType.Event
+                    : LauncherNewsEntryType.Info;
+
+            items.Add(new NewsItem(WebUtility.HtmlDecode(title).Trim(), fullUrl, date, type));
+        }
+
+        return items;
+    }
+
+    private static List<CarouselItem> ParseTofGlobalBannerJs(string script, string prefix)
+    {
+        var items = new List<CarouselItem>();
+        string? arraySlice = ExtractJsAssignedArray(script, prefix + "news_data");
+        if (string.IsNullOrEmpty(arraySlice)) return items;
+
+        try
+        {
+            using var doc = JsonDocument.Parse(arraySlice);
+            if (doc.RootElement.ValueKind != JsonValueKind.Array) return items;
+
+            foreach (JsonElement el in doc.RootElement.EnumerateArray())
+            {
+                string? big = el.TryGetProperty("bigpic", out JsonElement bp) && bp.ValueKind == JsonValueKind.String
+                    ? bp.GetString()
+                    : null;
+                if (string.IsNullOrEmpty(big)) continue;
+
+                string? title = el.TryGetProperty("title", out JsonElement tt) && tt.ValueKind == JsonValueKind.String
+                    ? tt.GetString()
+                    : null;
+                string? link = el.TryGetProperty("link", out JsonElement lk) && lk.ValueKind == JsonValueKind.String
+                    ? lk.GetString()
+                    : null;
+                items.Add(new CarouselItem(title, big, link ?? string.Empty));
+            }
+        }
+        catch
+        {
+            // Fallback to regex field extraction if vendor JS contains trailing commas.
+            foreach (Match entry in JsSimpleObjectRegex().Matches(arraySlice))
+            {
+                string obj = entry.Groups[1].Value;
+                string? big = TryExtractJsDoubleQuotedField(obj, "bigpic");
+                if (string.IsNullOrEmpty(big)) continue;
+                string? link = TryExtractJsDoubleQuotedField(obj, "link");
+                items.Add(new CarouselItem(null, big, link ?? string.Empty));
+            }
+        }
+
+        return items;
+    }
+
+    private List<SocialItem> ParseTofGlobalSocialJs(string script, string langKey)
+    {
+        var items = new List<SocialItem>();
+        if (string.IsNullOrEmpty(script)) return items;
+
+        int marker = script.IndexOf($"\"{langKey}\"", StringComparison.Ordinal);
+        if (marker < 0) return items;
+
+        int braceStart = script.IndexOf('{', marker);
+        if (braceStart < 0) return items;
+
+        int braceEnd = FindBalancedObjectEnd(script, braceStart);
+        if (braceEnd <= braceStart) return items;
+
+        string block = script.Substring(braceStart, braceEnd - braceStart + 1);
+        ReadOnlySpan<(string JsField, string IconKey)> fields =
+        [
+            ("home", "home"),
+            ("Client_discord", "discord"),
+            ("Client_x", "x"),
+            ("Client_ytb", "youtube"),
+            ("Client_fb", "facebook"),
+            ("Client_Lounge", "naver")
+        ];
+
+        foreach ((string jsField, string iconKey) in fields)
+        {
+            string? raw = TryExtractJsDoubleQuotedField(block, jsField);
+            string? url = NormalizeHttpOrRelativeUrl(raw?.Trim());
+            if (string.IsNullOrEmpty(url)) continue;
+            string key = PerfectWorldSocialMediaIcons.InferKeyFromUrl(url, iconKey);
+            items.Add(new SocialItem(key, url, null, null));
+        }
+
+        return items;
+    }
+
+    private static string? ExtractJsAssignedArray(string script, string varName)
+    {
+        if (string.IsNullOrEmpty(script)) return null;
+        int idx = script.IndexOf(varName, StringComparison.Ordinal);
+        if (idx < 0) return null;
+
+        int eq = script.IndexOf('=', idx + varName.Length);
+        if (eq < 0) return null;
+
+        int arrStart = script.IndexOf('[', eq + 1);
+        if (arrStart < 0) return null;
+
+        int depth = 0;
+        char quote = '\0';
+        bool escape = false;
+        for (int i = arrStart; i < script.Length; i++)
+        {
+            char c = script[i];
+            if (escape)
+            {
+                escape = false;
+                continue;
+            }
+            if (quote != '\0')
+            {
+                if (c == '\\') escape = true;
+                else if (c == quote) quote = '\0';
+                continue;
+            }
+            if (c is '"' or '\'') quote = c;
+            else if (c == '[') depth++;
+            else if (c == ']' && --depth == 0) return script.Substring(arrStart, i - arrStart + 1);
+        }
+
+        return null;
+    }
+
+    private static string? TryExtractJsDoubleQuotedField(string objText, string fieldName)
+    {
+        string needle = $"\"{fieldName}\"";
+        int idx = objText.IndexOf(needle, StringComparison.Ordinal);
+        if (idx < 0) return null;
+
+        int colon = objText.IndexOf(':', idx + needle.Length);
+        if (colon < 0) return null;
+
+        int qStart = colon + 1;
+        while (qStart < objText.Length && char.IsWhiteSpace(objText[qStart]))
+            qStart++;
+        if (qStart >= objText.Length || objText[qStart] != '"')
+            return null;
+
+        var sb = new System.Text.StringBuilder();
+        bool escape = false;
+        for (int i = qStart + 1; i < objText.Length; i++)
+        {
+            char c = objText[i];
+            if (escape)
+            {
+                sb.Append(c);
+                escape = false;
+                continue;
+            }
+            if (c == '\\')
+            {
+                escape = true;
+                continue;
+            }
+            if (c == '"')
+                return sb.ToString();
+            sb.Append(c);
+        }
+
+        return null;
     }
 
     // 异环 / NTE: a <ul class="ewm-list"> sidebar of <li class="icon-XXX"> entries.
@@ -942,8 +1274,23 @@ public partial class PerfectWorldLauncherApiNews : LauncherApiNewsBase
 
     private readonly record struct SocialItem(string Key, string? ClickUrl, string? QrImage, string? Tip);
 
-    [GeneratedRegex(@"class=""[^""]*\bnews-cont\b[^""]*""[^>]*>\s*<ul[^>]*>(.*?)</ul>", RegexOptions.Singleline | RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"class=""[^""]*\bnews[-_]cont\b[^""]*""[^>]*>(?:(?!</div|<ul).)*?<ul[^>]*>(.*?)</ul>", RegexOptions.Singleline | RegexOptions.IgnoreCase)]
     private static partial Regex NewsContRegex();
+
+    [GeneratedRegex(@"<ul[^>]*class=""[^""]*\bnews[-_]tab\b[^""]*""[^>]*>(.*?)</ul>", RegexOptions.Singleline | RegexOptions.IgnoreCase)]
+    private static partial Regex NewsTabListRegex();
+
+    [GeneratedRegex(@"([0-9]{2,4}[/.-][0-9]{1,2}(?:[/.-][0-9]{1,2})?)")]
+    private static partial Regex TrailingDateRegex();
+
+    [GeneratedRegex(@"<div[^>]*class=""[^""]*\bnavBar\b[^""]*""[^>]*>(.*?)</div>", RegexOptions.Singleline | RegexOptions.IgnoreCase)]
+    private static partial Regex NavBarRegex();
+
+    [GeneratedRegex(@"\{([^{}]*)\}", RegexOptions.Singleline)]
+    private static partial Regex JsSimpleObjectRegex();
+
+    [GeneratedRegex(@"/(20[0-9]{2})([01][0-9])([0-3][0-9])/")]
+    private static partial Regex UrlYyyyMmDdRegex();
 
     [GeneratedRegex(@"<li[^>]*>(.*?)</li>", RegexOptions.Singleline | RegexOptions.IgnoreCase)]
     private static partial Regex GenericLiRegex();
@@ -1034,13 +1381,13 @@ public partial class PerfectWorldLauncherApiNews : LauncherApiNewsBase
     [GeneratedRegex(@"<li>(.*?)</li>", RegexOptions.Singleline)]
     private static partial Regex ShareItemRegex();
 
-    [GeneratedRegex(@"share-icon-([a-zA-Z0-9]+)")]
+    [GeneratedRegex(@"\bshare-icon(?:-|\s+)(?!box\b)([a-zA-Z0-9_-]+)", RegexOptions.IgnoreCase)]
     private static partial Regex ShareKeyRegex();
 
     [GeneratedRegex(@"<a\b[^>]*\bhref\s*=\s*""([^""]+)""", RegexOptions.IgnoreCase)]
     private static partial Regex ShareHrefRegex();
 
-    [GeneratedRegex(@"<p>([^<]*)</p>", RegexOptions.Singleline)]
+    [GeneratedRegex(@"<(?:p|span)>([^<]+)</(?:p|span)>", RegexOptions.Singleline | RegexOptions.IgnoreCase)]
     private static partial Regex ShareTipRegex();
 
     [GeneratedRegex(@"<a\b[^>]*\bhref\s*=\s*""([^""]+)""[^>]*>\s*<div\b[^>]*\bclass\s*=\s*""[^""]*\bsns_(?!button\b)([a-zA-Z0-9_-]+)\b[^""]*""[^>]*>\s*</div>\s*</a>", RegexOptions.Singleline | RegexOptions.IgnoreCase)]

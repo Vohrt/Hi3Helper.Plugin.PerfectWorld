@@ -1,7 +1,7 @@
 # AGENTS.md — Hi3Helper.Plugin.PerfectWorld
 
 为 [Collapse Launcher](https://github.com/CollapseLauncher/Collapse) 开发 **完美世界 `pw_sdk` / PatcherSDK** 第三方插件集合，采用 **可复用发行商 Core + 每游戏薄插件** 架构。
-当前支持：**《异环 / Neverness To Everness》**（UE5，中国大陆 / Bilibili / 国际服 / 台港澳 4 个 Collapse 原生区服预设）与 **《女神异闻录：夜幕魅影 / P5X》**（Unity IL2CPP，中国大陆 / 台港澳 / 韩服 / 东南亚 4 个 Collapse 原生区服预设）。
+当前支持：**《异环 / Neverness To Everness》**（UE5，中国大陆 / Bilibili / 国际服 / 台港澳 4 个 Collapse 原生区服预设）、**《女神异闻录：夜幕魅影 / P5X》**（Unity IL2CPP，中国大陆 / 台港澳 / 韩服 / 东南亚 4 个 Collapse 原生区服预设）与 **《幻塔 / Tower of Fantasy》**（UE4，中国大陆 / 国际服[含欧美·日·韩·东南亚统一客户端] / 台港澳 3 个 Collapse 原生区服预设）。
 
 ---
 
@@ -19,16 +19,17 @@ Hi3Helper.Plugin.PerfectWorld/
 │   │   ├── PerfectWorldGameManager.cs          # 版本/分支探测、安装定位、并发冷启动预热
 │   │   ├── PerfectWorldGameInstaller*.cs       # 全量安装 / Dijkstra 多跳 HDIFF13 差分 / 预下载 / 启动器更新 / 语音 pak
 │   │   ├── PerfectWorldPerFileProgressTracker.cs # 并发下载单焦点逐文件进度上报（防内圈抽搐）
-│   │   ├── PerfectWorldGameLauncher.cs         # 静默/隐身启动调度、50ms 日志监控、显形看门狗、DX11/12 传递
-│   │   ├── LauncherAutoClickSession.cs         # CREATE_SUSPENDED + QueueUserAPC 预注入与 4 路生命周期事件
+│   │   ├── PerfectWorldGameLauncher.cs         # 静默/隐身启动调度、50ms 动态日志监控、显形看门狗、DX11/12 传递
+│   │   ├── LauncherAutoClickSession.cs         # CREATE_SUSPENDED + x64/WOW64-x86 预注入与 4 路生命周期事件
 │   │   ├── PerfectWorldGameSettings.cs         # 原生 GameSettingsPage + 按区服持久化 JSON
 │   │   ├── PerfectWorldGameIntegrity.cs        # 独立完整性校验/修复原生导出
 │   │   └── Api/                                # 清单、PatcherSDK 状态同步 (AES+ZLib)、各区服媒体与公告接口
 │   ├── Localization/PerfectWorldLocalization.cs # 零反射 5 语言动态本地化 (zh-CN/zh-TW/en-US/ja-JP/ko-KR)
-│   ├── Native/PwAutoClick/                     # PwAutoClick.cpp + build.ps1 -> 预编译嵌入 ../PwAutoClick.dll
+│   ├── Native/PwAutoClick/                     # PwAutoClick.cpp + build.ps1 -> 嵌入 ../PwAutoClick.dll & ../PwAutoClick_x86.dll
 │   └── Utils/                                  # PatcherXml0 加解密、纯 C# RGBA PNG 合成器、qres 提取、进程探针
 ├── Hi3Helper.Plugin.NTE/               # 异环薄插件 (AssemblyName: NTE；4 区服配置见 NteRegionConfigs.cs)
 ├── Hi3Helper.Plugin.P5X/               # P5X 薄插件 (AssemblyName: P5X；4 区服配置见 P5xRegionConfigs.cs)
+├── Hi3Helper.Plugin.ToF/               # 幻塔薄插件 (AssemblyName: ToF；3 区服配置见 TofRegionConfigs.cs)
 ├── Directory.Build.targets             # 隔离传向子模块的 Version* 属性，按 /p:PluginVersion 生成 PluginVersion.g.cs
 ├── Indexer.exe                         # 官方 Collapse PluginPackerAndIndexer v1.3.0 (.NET 11)
 ├── CompileAOTAndShip.bat               # 一键 NativeAOT 发布 + 去符号 + Indexer + 门禁
@@ -44,13 +45,13 @@ Hi3Helper.Plugin.PerfectWorld/
 
 ---
 
-## 当前基线与工作流约定（2026-12-07）
+## 当前基线与工作流约定（2026-12-14）
 
-- **线上基线**：`main` @ `75d3481`，正式发布 **`v1.2.0`**（GitHub Actions Run `47654183094`，GitHub Releases `NTE@v1.2.0` & `P5X@v1.2.0`，`release` 自更新分支已核验 `PluginVersion=1.2.0.0` / `PluginStandardVersion=0.1.7.0`）。
+- **最新开发基线**：**`v1.4.0`**（线上前一正式版为 `v1.3.0` @ `776dd5b`，新增 P5X 四区服；`v1.4.0` 新增 `Hi3Helper.Plugin.ToF` 三区服与 x64/WOW64-x86 双架构 Ghost Launcher）。
 - **已验证能力**：
   - `.NET 11` + `Hi3Helper.Plugin.Core` API `0.1.7.0` + `SharpHPatchZ` v3 多跳无 2 GiB 上限差分 + 预下载复用。
-  - **Ghost Launcher 无感隐身启动（`v1.2.0`）**：`CREATE_SUSPENDED` + `QueueUserAPC` 预注入 `PwAutoClick.dll`，经 `LdrRegisterDllNotification` 挂钩 `qwindows.dll`，以 `DWMWA_CLOAK = 1` + `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` + `/mute /disableVideo` 全程隐身；游戏进程拉起后豁免游戏内 `QGameCoverWnd` 登录/支付浮层；冲突/更新/错误/`MessageBoxW`/超时自动触发 `PWAC_REVEAL_EVENT` 显形；设置页提供 `launch.hide_official_launcher`（默认开）；NTE 经官方启动器正确通过 `Config.ini [Setting] Dx11=1/0` 与 `gameCmd=-dx12` 传递图形 API。
-  - NTE 与 P5X 均支持 4 区服原生预设（各共享 4.5s 并发冷启动预热；P5X 覆盖中国大陆 / 台港澳 `2000005` / 韩服 `1000150` / 东南亚 `2000018`，并按 `GameID` + `Branch` 区分同路径的 CN 与 SEA）、按需语音保留与同步、原生 `GameSettingsPage` + 纯 C# PNG 叠加层合成器、零反射 5 语本地化、`PatcherSDK` 加密 `<RemoteContent>` + 自动备份/原子回滚、并发下载单焦点进度上报。
+  - **Ghost Launcher 双架构无感隐身启动（`v1.2.0` / `v1.4.0`）**：`CREATE_SUSPENDED` + `QueueUserAPC`（x64）或 `RtlQueueApcWow64Thread`（32 位 WOW64，如幻塔国服 `WmgpMobileGame.exe`）预注入 `PwAutoClick.dll` / `PwAutoClick_x86.dll`，经 `LdrRegisterDllNotification` 挂钩 `qwindows.dll`，以 `DWMWA_CLOAK = 1` + `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` + `/mute /disableVideo` 全程隐身；游戏进程拉起后豁免游戏内 `QGameCoverWnd` 登录/支付浮层；冲突/更新/错误/`MessageBoxW`/超时自动触发 `PWAC_REVEAL_EVENT` 显形；设置页提供 `launch.hide_official_launcher`（默认开）；NTE 与幻塔均通过官方启动器原生 `Config.ini [Setting] Dx11=1/0` 与 `gameCmd=-dx12` 传递图形 API。
+  - NTE（4 区服）、P5X（4 区服）与幻塔 ToF（3 区服：中国大陆 `1256` / 国际服 `1000129`［统一覆盖欧美·日·韩·东南亚］/ 台港澳 `2000003`，按 `GameID` + `Branch` 区分同路径的国服与台服 `WmGpLaunch`）均支持共享 4.5s 并发冷启动预热、按需语音保留与同步（NTE）、原生 `GameSettingsPage` + 纯 C# PNG 叠加层合成器、零反射 5 语本地化、`PatcherSDK` 加密 `<RemoteContent>` + 自动备份/原子回滚、并发下载单焦点进度上报。
 - **发布与真机习惯**：用户使用安装版 Collapse（当前 `1.84.10`）；**不要直接部署到本地 `_plugins\`**，本地验证通过后推送 `origin/main` 并触发 GitHub Actions `release.yml` 发版，由 Collapse 自更新拉取验证。
 - **工具链命令提示**：
   - 沙箱内 `git` 联网走 OpenSSL：`git -c http.sslBackend=openssl fetch`；推送使用 `gh` 凭据助手：`git -c http.sslBackend=openssl -c "credential.helper=" -c "credential.helper=!gh auth git-credential" push origin main`。
@@ -69,20 +70,20 @@ dotnet build Hi3Helper.Plugin.PerfectWorld.slnx -c ReleaseNoReflection
 # 2. 重建原生辅助 DLL（仅修改 PwAutoClick.cpp 后需要）
 powershell -ExecutionPolicy Bypass -File .\Hi3Helper.PerfectWorld.Core\Native\PwAutoClick\build.ps1
 
-# 3. 一键 NativeAOT 编译 + 索引 + 门禁（<游戏 1=NTE 2=P5X> <优化 1=Size 2=Speed 3=Debug 4-6=NoReflection>）
+# 3. 一键 NativeAOT 编译 + 索引 + 门禁（<游戏 1=NTE 2=P5X 3=ToF> <优化 1=Size 2=Speed 3=Debug 4-6=NoReflection>）
 .\CompileAOTAndShip.bat 1 2
 
 # 4. 手动 NativeAOT 发布（务必使用 /p:PluginVersion=...，绝不可用全局 /p:Version=...）
 $env:PATH = "C:\Program Files (x86)\Microsoft Visual Studio\Installer;$env:PATH"
-dotnet publish Hi3Helper.Plugin.NTE\Hi3Helper.Plugin.NTE.csproj -c Release -r win-x64 /p:PublishProfile=ReleasePublish-O2 /p:PluginVersion=1.2.0
+dotnet publish Hi3Helper.Plugin.ToF\Hi3Helper.Plugin.ToF.csproj -c Release -r win-x64 /p:PublishProfile=ReleasePublish-O2 /p:PluginVersion=1.4.0
 
 # 5. 包内容与 COM ABI 门禁（改动脚本后须在 powershell 5.1 与 pwsh 7 双环境实测）
-.\scripts\Test-PerfectWorldPackage.ps1 -PublishDir <dir> -Game NTE -ExpectedPluginVersion 1.2.0
-.\scripts\Test-PerfectWorldNativePlugin.ps1 -DllPath <dir>\NTE.dll -Game NTE -ExpectedPluginVersion 1.2.0
+.\scripts\Test-PerfectWorldPackage.ps1 -PublishDir <dir> -Game ToF -ExpectedPluginVersion 1.4.0
+.\scripts\Test-PerfectWorldNativePlugin.ps1 -DllPath <dir>\ToF.dll -Game ToF -ExpectedPluginVersion 1.4.0
 
 # 6. 触发 GitHub Actions 正式发版并监控
 $env:PATH = "C:\Program Files\GitHub CLI;$env:PATH"
-gh workflow run release.yml -R Vohrt/Hi3Helper.Plugin.PerfectWorld --ref main -f game=all -f version=1.2.0 -f publish_profile=ReleasePublish-O2 -f prerelease=false
+gh workflow run release.yml -R Vohrt/Hi3Helper.Plugin.PerfectWorld --ref main -f game=all -f version=1.4.0 -f publish_profile=ReleasePublish-O2 -f prerelease=false
 ```
 
 ---
@@ -105,8 +106,8 @@ gh workflow run release.yml -R Vohrt/Hi3Helper.Plugin.PerfectWorld --ref main -f
 ### 下载、PatcherSDK 与 Ghost Launcher
 10. **并发下载单槽位进度抽搐**：Collapse 内圈 `ProgressRingPerFile` 只有一个全局单文件进度槽位（`SharedStaticV1Ext.InvokePerFileProgress`）。并发下载时绝不可让多线程直接互相覆盖上报，必须统一经 `PerfectWorldPerFileProgressTracker` 锁定单一焦点文件至完成/中止后再 FIFO 切换，且回调在锁外触发防反向 P/Invoke 死锁。
 11. **`PatcherSDK` 记账同步**：安装/更新后须同步写出 `PatcherSDK\config.xml`（含加密 `<RemoteContent>`）、`ResList.xml` 与 `tmp\client.xml`（写入前留存备份、失败原子回滚）；无 `tag` 结构（P5X）省略 `<Tag>`/`<BaseTag>`；NTE 按磁盘已有语音动态维护 `<BaseVerson>` 节。
-12. **Ghost Launcher（`PwAutoClick.dll`）安全不变量**：
-    - 绝不注入或触碰游戏本体进程（`HTGame.exe` / `P5X.exe`）及反作弊，仅作用于官方 Qt 启动器进程。
+12. **Ghost Launcher（`PwAutoClick.dll` / `PwAutoClick_x86.dll`）安全不变量**：
+    - 绝不注入或触碰游戏本体进程（`HTGame.exe` / `P5X.exe` / `QRSL.exe`）及反作弊，仅作用于官方 Qt 启动器进程。
     - `TryStartSuspendedAndInject` 传 UTF-16 环境块必须带 `CREATE_UNICODE_ENVIRONMENT`，且必须在 `finally` 保证 `ResumeThread` 绝不留挂起进程。
     - `PwAutoClick.dll` 静态链接 `dwmapi.lib` / `shell32.lib`，`DllMain` 与 `LdrRegisterDllNotification` 回调内严禁 `LoadLibrary` 或 `CreateToolhelp32Snapshot`。
     - 窗口隐身采用 `DWMWA_CLOAK = 1` + `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`（勿强加 `WS_EX_LAYERED` 以免干扰 Qt Quick ANGLE/DirectComposition 交换链）；`NTEGame.exe` / `P5XGame.exe` 含 `requireAdministrator` 清单，非提权沙箱内自测请用 `asInvoker` 测试壳加载真实厂商 `Qt5Core.dll`/`Qt5Qml.dll`/`qwindows.dll` 验证，严禁绕过 UAC。

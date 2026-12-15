@@ -4,7 +4,7 @@ param(
     [string]$PublishDir,
 
     [Parameter(Mandatory = $true)]
-    [ValidateSet('NTE', 'P5X')]
+    [ValidateSet('NTE', 'P5X', 'ToF')]
     [string]$Game,
 
     [string]$ExpectedPluginVersion = '',
@@ -98,7 +98,8 @@ Write-Host "[PackageGate] PE32+ x64 NativeAOT check passed ($Game.dll, $([math]:
 $forbiddenNames = @(
     'NTEGame.exe', 'NTELauncher.exe', 'HTGame.exe',
     'P5XGame.exe', 'P5XLauncher.exe', 'P5X.exe',
-    'WPGameClientSDK_64.dll', 'PatcherSDK_x64.dll',
+    'WmgpMobileGame.exe', 'WmgpLauncher.exe', 'HottaGame.exe', 'HottaLauncher.exe', 'QRSL.exe',
+    'WPGameClientSDK_64.dll', 'PatcherSDK_x64.dll', 'PatcherSDK_x86.dll',
     'libzstd.dll', 'libzstd-bmi2.dll', 'libzstd.so'
 )
 $forbiddenExts = @('.tmp', '.bak', '.log')

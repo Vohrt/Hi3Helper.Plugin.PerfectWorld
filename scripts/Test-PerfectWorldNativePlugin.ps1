@@ -4,7 +4,7 @@ param(
     [string]$DllPath,
 
     [Parameter(Mandatory = $true)]
-    [ValidateSet('NTE', 'P5X')]
+    [ValidateSet('NTE', 'P5X', 'ToF')]
     [string]$Game,
 
     [string]$ExpectedPluginVersion = '',
@@ -17,17 +17,21 @@ $ErrorActionPreference = 'Stop'
 $resolvedDll = (Resolve-Path -LiteralPath $DllPath).Path
 Write-Host "[AbiSmoke] Probing native COM ABI for $Game at: $resolvedDll"
 
-$expectedProfiles = if ($Game -eq 'NTE') {
-    @('NevernessToEverness', 'NevernessToEvernessBilibili', 'NevernessToEvernessGlobal', 'NevernessToEvernessTaiwan')
-} else {
-    @('PersonaFiveThePhantomX', 'PersonaFiveThePhantomXTaiwan', 'PersonaFiveThePhantomXKorea', 'PersonaFiveThePhantomXSea')
+$expectedProfiles = switch ($Game) {
+    'NTE' { @('NevernessToEverness', 'NevernessToEvernessBilibili', 'NevernessToEvernessGlobal', 'NevernessToEvernessTaiwan') }
+    'P5X' { @('PersonaFiveThePhantomX', 'PersonaFiveThePhantomXTaiwan', 'PersonaFiveThePhantomXKorea', 'PersonaFiveThePhantomXSea') }
+    'ToF' { @('TowerOfFantasy', 'TowerOfFantasyGlobal', 'TowerOfFantasyTaiwan') }
 }
-$expectedZones = if ($Game -eq 'NTE') {
-    @('Mainland China', 'Bilibili', 'Global', 'TW/HK/MO')
-} else {
-    @('Mainland China', 'TW/HK/MO', 'Korea', 'Southeast Asia')
+$expectedZones = switch ($Game) {
+    'NTE' { @('Mainland China', 'Bilibili', 'Global', 'TW/HK/MO') }
+    'P5X' { @('Mainland China', 'TW/HK/MO', 'Korea', 'Southeast Asia') }
+    'ToF' { @('Mainland China', 'Global', 'TW/HK/MO') }
 }
-$expectedPluginNameEn = if ($Game -eq 'NTE') { 'Neverness To Everness Plugin' } else { 'Persona 5: The Phantom X Plugin' }
+$expectedPluginNameEn = switch ($Game) {
+    'NTE' { 'Neverness To Everness Plugin' }
+    'P5X' { 'Persona 5: The Phantom X Plugin' }
+    'ToF' { 'Tower of Fantasy Plugin' }
+}
 
 $csharp = @'
 using System;
@@ -305,6 +309,10 @@ public static class PerfectWorldAbiProbe
                                   !settingsJson.Contains("launch.graphics_api")))
                 throw new InvalidOperationException("NTE settings page JSON[" + i + "] missing expected NTE keys.");
 
+            if (game == "ToF" && (!settingsJson.Contains("media.dynamic_video_background") ||
+                                  !settingsJson.Contains("launch.graphics_api")))
+                throw new InvalidOperationException("ToF settings page JSON[" + i + "] missing expected ToF keys.");
+
             if (i == 0)
             {
                 firstPresetPtr = presetPtr;
@@ -341,7 +349,11 @@ public static class PerfectWorldAbiProbe
         if (hr != 0) throw new InvalidOperationException("SetPluginLocaleId(zh-CN) failed.");
         hr = getNameFn(pluginPtr, out pluginNamePtr);
         string zhName = ReadAndFreeComString(pluginNamePtr);
-        string expectedZhPrefix = game == "NTE" ? "\u300a\u5f02\u73af\u300b" : "\u300a\u5973\u795e\u5f02\u95fb\u5f55";
+        string expectedZhPrefix = game == "NTE"
+            ? "\u300a\u5f02\u73af\u300b"
+            : game == "ToF"
+                ? "\u300a\u5e7b\u5854\u300b"
+                : "\u300a\u5973\u795e\u5f02\u95fb\u5f55";
         if (!zhName.StartsWith(expectedZhPrefix, StringComparison.Ordinal))
             throw new InvalidOperationException("Localized zh-CN plugin name mismatch: got '" + zhName + "'");
         setLocaleFn(pluginPtr, "en-US");

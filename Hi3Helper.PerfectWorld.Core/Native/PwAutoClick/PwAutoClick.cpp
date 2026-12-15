@@ -93,29 +93,59 @@ typedef LONG (NTAPI* LdrRegisterDllNotificationFn)(
 static constexpr ULONG kLdrDllNotificationReasonLoaded = 1;
 
 // ---------------------------------------------------------------------------------------------------
-// Verified Qt 5.15.17 export symbol names (from dumpbin /exports on the shipped DLLs).
+// Verified Qt 5.15.x export symbol names (from dumpbin /exports on shipped x64 & x86 DLLs).
 // ---------------------------------------------------------------------------------------------------
+#ifdef _WIN64
 static const char* kSym_setContextProperty =
     "?setContextProperty@QQmlContext@@QEAAXAEBVQString@@PEAVQObject@@@Z";
+static const char* kSym_qmlViewSetContextProperty =
+    "?setContextProperty@QmlView@@QEAAXAEBVQString@@PEAVQObject@@@Z";
 static const char* kSym_utf16 =
     "?utf16@QString@@QEBAPEBGXZ";
 static const char* kSym_invokeMethod =
     "?invokeMethod@QMetaObject@@SA_NPEAVQObject@@PEBDW4ConnectionType@Qt@@VQGenericArgument@@333333333@Z";
+#else
+static const char* kSym_setContextProperty =
+    "?setContextProperty@QQmlContext@@QAEXABVQString@@PAVQObject@@@Z";
+static const char* kSym_qmlViewSetContextProperty =
+    "?setContextProperty@QmlView@@QAEXABVQString@@PAVQObject@@@Z";
+static const char* kSym_utf16 =
+    "?utf16@QString@@QBEPBGXZ";
+static const char* kSym_invokeMethod =
+    "?invokeMethod@QMetaObject@@SA_NPAVQObject@@PBDW4ConnectionType@Qt@@VQGenericArgument@@333333333@Z";
+#endif
 
 // ---------------------------------------------------------------------------------------------------
-// Function pointer typedefs.
+// Function pointer typedefs (x64 Microsoft ABI vs x86 __thiscall / __cdecl).
 // ---------------------------------------------------------------------------------------------------
+#ifdef _WIN64
 typedef const wchar_t* (*Utf16Fn)(const void* qstringThis);
-typedef void          (*SetCtxPropFn)(void* qmlContextThis, const void* qstringRef, void* qobject);
-typedef bool          (*InvokeMethodFn)(void* obj, const char* member, int connType,
-                                        void* v0, void* v1, void* v2, void* v3, void* v4,
-                                        void* v5, void* v6, void* v7, void* v8, void* v9);
+typedef void           (*SetCtxPropFn)(void* ctxThis, const void* qstringRef, void* qobject);
+typedef bool           (*InvokeMethodFn)(void* obj, const char* member, int connType,
+                                         void* v0, void* v1, void* v2, void* v3, void* v4,
+                                         void* v5, void* v6, void* v7, void* v8, void* v9);
+#else
+struct QGenArg32
+{
+    const void* data;
+    const char* name;
+};
+static_assert(sizeof(QGenArg32) == 8, "x86 QGenericArgument must be 8 bytes");
+
+typedef const wchar_t* (__thiscall* Utf16Fn)(const void* qstringThis);
+typedef void           (__thiscall* SetCtxPropFn)(void* ctxThis, const void* qstringRef, void* qobject);
+typedef bool           (__cdecl* InvokeMethodFn)(void* obj, const char* member, int connType,
+                                                 QGenArg32 v0, QGenArg32 v1, QGenArg32 v2, QGenArg32 v3, QGenArg32 v4,
+                                                 QGenArg32 v5, QGenArg32 v6, QGenArg32 v7, QGenArg32 v8, QGenArg32 v9);
+#endif
 
 typedef HWND     (WINAPI* CreateWindowExWFn)(DWORD, LPCWSTR, LPCWSTR, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, LPVOID);
 typedef BOOL     (WINAPI* ShowWindowFn)(HWND, int);
 typedef BOOL     (WINAPI* SetWindowPosFn)(HWND, HWND, int, int, int, int, UINT);
 typedef BOOL     (WINAPI* SetWindowPlacementFn)(HWND, const WINDOWPLACEMENT*);
+#ifdef _WIN64
 typedef LONG_PTR (WINAPI* SetWindowLongPtrWFn)(HWND, int, LONG_PTR);
+#endif
 typedef LONG     (WINAPI* SetWindowLongWFn)(HWND, int, LONG);
 typedef BOOL     (WINAPI* SetForegroundWindowFn)(HWND);
 typedef VOID     (WINAPI* SwitchToThisWindowFn)(HWND, BOOL);
@@ -133,16 +163,19 @@ static PVOID   g_dllNotifyCookie = nullptr;
 static SRWLOCK g_hookLock       = SRWLOCK_INIT;
 static SRWLOCK g_wndLock        = SRWLOCK_INIT;
 
-static Utf16Fn        g_utf16      = nullptr;
-static InvokeMethodFn g_invoke     = nullptr;
-static SetCtxPropFn   g_origSetCtx = nullptr;
+static Utf16Fn        g_utf16             = nullptr;
+static InvokeMethodFn g_invoke            = nullptr;
+static SetCtxPropFn   g_origSetCtx        = nullptr;
+static SetCtxPropFn   g_origQmlViewSetCtx = nullptr;
 static std::atomic<void*> g_targetObj{ nullptr };
 
 static CreateWindowExWFn    g_origCreateWindowExW    = nullptr;
 static ShowWindowFn         g_origShowWindow         = nullptr;
 static SetWindowPosFn       g_origSetWindowPos       = nullptr;
 static SetWindowPlacementFn g_origSetWindowPlacement = nullptr;
+#ifdef _WIN64
 static SetWindowLongPtrWFn  g_origSetWindowLongPtrW  = nullptr;
+#endif
 static SetWindowLongWFn     g_origSetWindowLongW     = nullptr;
 static SetForegroundWindowFn g_origSetForegroundWindow = nullptr;
 static SwitchToThisWindowFn g_origSwitchToThisWindow = nullptr;
@@ -297,6 +330,19 @@ static LONG_PTR MakeCloakedExStyle(LONG_PTR origEx)
     return (origEx & ~static_cast<LONG_PTR>(WS_EX_APPWINDOW)) | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
 }
 
+static void CallOrigSetWindowExStyle(HWND hwnd, LONG_PTR exStyle)
+{
+#ifdef _WIN64
+    if (g_origSetWindowLongPtrW)
+        g_origSetWindowLongPtrW(hwnd, GWL_EXSTYLE, exStyle);
+    else if (g_origSetWindowLongW)
+        g_origSetWindowLongW(hwnd, GWL_EXSTYLE, static_cast<LONG>(exStyle));
+#else
+    if (g_origSetWindowLongW)
+        g_origSetWindowLongW(hwnd, GWL_EXSTYLE, static_cast<LONG>(exStyle));
+#endif
+}
+
 static void UncloakSingleHwnd(HWND hwnd)
 {
     if (!hwnd || !IsWindow(hwnd)) return;
@@ -312,8 +358,8 @@ static void UncloakSingleHwnd(HWND hwnd)
     ReleaseSRWLockShared(&g_wndLock);
 
     ScopedHookGuard guard;
-    if (hasOrig && g_origSetWindowLongPtrW)
-        g_origSetWindowLongPtrW(hwnd, GWL_EXSTYLE, origEx);
+    if (hasOrig)
+        CallOrigSetWindowExStyle(hwnd, origEx);
 
     BOOL cloakVal = FALSE;
     DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloakVal, sizeof(cloakVal));
@@ -444,8 +490,8 @@ static void CloakHwnd(HWND hwnd, bool markShownBeforeGame)
     ReleaseSRWLockExclusive(&g_wndLock);
 
     ScopedHookGuard guard;
-    if (curEx != desiredEx && g_origSetWindowLongPtrW)
-        g_origSetWindowLongPtrW(hwnd, GWL_EXSTYLE, desiredEx);
+    if (curEx != desiredEx)
+        CallOrigSetWindowExStyle(hwnd, desiredEx);
 
     BOOL cloakVal = TRUE;
     DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloakVal, sizeof(cloakVal));
@@ -465,8 +511,8 @@ static void RecordOrigExStyleAndCloak(HWND hwnd, LONG_PTR origExPassed, bool had
 
     ScopedHookGuard guard;
     LONG_PTR desiredEx = MakeCloakedExStyle(origExPassed);
-    if (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) != desiredEx && g_origSetWindowLongPtrW)
-        g_origSetWindowLongPtrW(hwnd, GWL_EXSTYLE, desiredEx);
+    if (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) != desiredEx)
+        CallOrigSetWindowExStyle(hwnd, desiredEx);
 
     BOOL cloakVal = TRUE;
     DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloakVal, sizeof(cloakVal));
@@ -496,8 +542,8 @@ static void RevealAllWindows()
             const TrackedWnd& w = trackedCopy[i];
             if (!w.hwnd || w.exemptOverlay || !IsWindow(w.hwnd)) continue;
 
-            if (w.hasOrigExStyle && g_origSetWindowLongPtrW)
-                g_origSetWindowLongPtrW(w.hwnd, GWL_EXSTYLE, w.origExStyle);
+            if (w.hasOrigExStyle)
+                CallOrigSetWindowExStyle(w.hwnd, w.origExStyle);
 
             BOOL cloakVal = FALSE;
             DwmSetWindowAttribute(w.hwnd, DWMWA_CLOAK, &cloakVal, sizeof(cloakVal));
@@ -528,15 +574,15 @@ static void RevealAllWindows()
 }
 
 // ---------------------------------------------------------------------------------------------------
-// Qt5Qml hook: captures BackgroudStageScheduler QObject*.
+// Qt5Qml / QmGUI hooks: capture BackgroudStageScheduler QObject*.
 // ---------------------------------------------------------------------------------------------------
 static void TryResolveQtSymbolsImmediate();
 
-static void Hooked_SetContextProperty(void* qmlContextThis, const void* qstringRef, void* qobject)
+static void TryCaptureContextObject(const void* qstringRef, void* qobject)
 {
     __try
     {
-        if (!g_utf16 || !g_origSetCtx)
+        if (!g_utf16 || (!g_origSetCtx && !g_origQmlViewSetCtx))
             TryResolveQtSymbolsImmediate();
 
         if (!g_targetObj.load(std::memory_order_acquire) && g_utf16 && qstringRef)
@@ -552,10 +598,39 @@ static void Hooked_SetContextProperty(void* qmlContextThis, const void* qstringR
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
     }
+}
 
+#ifdef _WIN64
+static void Hooked_SetContextProperty(void* qmlContextThis, const void* qstringRef, void* qobject)
+{
+    TryCaptureContextObject(qstringRef, qobject);
     if (g_origSetCtx)
         g_origSetCtx(qmlContextThis, qstringRef, qobject);
 }
+
+static void Hooked_QmlViewSetContextProperty(void* qmlViewThis, const void* qstringRef, void* qobject)
+{
+    TryCaptureContextObject(qstringRef, qobject);
+    if (g_origQmlViewSetCtx)
+        g_origQmlViewSetCtx(qmlViewThis, qstringRef, qobject);
+}
+#else
+// On 32-bit x86 MSVC, non-static member functions use __thiscall (ECX = this, callee cleans stack).
+// Matching __thiscall with a standalone function uses __fastcall (ECX = this, EDX = unused dummy).
+static void __fastcall Hooked_SetContextProperty(void* qmlContextThis, void*, const void* qstringRef, void* qobject)
+{
+    TryCaptureContextObject(qstringRef, qobject);
+    if (g_origSetCtx)
+        g_origSetCtx(qmlContextThis, qstringRef, qobject);
+}
+
+static void __fastcall Hooked_QmlViewSetContextProperty(void* qmlViewThis, void*, const void* qstringRef, void* qobject)
+{
+    TryCaptureContextObject(qstringRef, qobject);
+    if (g_origQmlViewSetCtx)
+        g_origQmlViewSetCtx(qmlViewThis, qstringRef, qobject);
+}
+#endif
 
 // ---------------------------------------------------------------------------------------------------
 // Win32 windowing & tray IAT hooks (Ghost Mode).
@@ -607,6 +682,7 @@ static HWND WINAPI Hooked_CreateWindowExW(
     return hwnd;
 }
 
+#ifdef _WIN64
 static LONG_PTR WINAPI Hooked_SetWindowLongPtrW(HWND hwnd, int nIndex, LONG_PTR dwNewLong)
 {
     if (t_inHook)
@@ -635,11 +711,20 @@ static LONG_PTR WINAPI Hooked_SetWindowLongPtrW(HWND hwnd, int nIndex, LONG_PTR 
 
     return g_origSetWindowLongPtrW(hwnd, nIndex, dwNewLong);
 }
+#endif
 
 static LONG WINAPI Hooked_SetWindowLongW(HWND hwnd, int nIndex, LONG dwNewLong)
 {
     if (t_inHook)
         return g_origSetWindowLongW(hwnd, nIndex, dwNewLong);
+
+    // On 32-bit x86, SetWindowLongPtrW compiles down to SetWindowLongW with GWLP_HWNDPARENT (-8).
+    if (nIndex == GWLP_HWNDPARENT && dwNewLong != 0 &&
+        IsExternalProcessHwnd(reinterpret_cast<HWND>(static_cast<INT_PTR>(dwNewLong))))
+    {
+        MarkExemptOverlayAndUncloak(hwnd, true);
+        return g_origSetWindowLongW(hwnd, nIndex, dwNewLong);
+    }
 
     if (nIndex == GWL_EXSTYLE && ShouldCloakWindow(hwnd, false))
     {
@@ -838,13 +923,13 @@ static BOOL WINAPI Hooked_ShellNotifyIconW(DWORD dwMessage, PNOTIFYICONDATAW lpD
 // ---------------------------------------------------------------------------------------------------
 static bool PatchIatSlot(IMAGE_THUNK_DATA* addrThunk, void* hook)
 {
-    if (reinterpret_cast<void*>(addrThunk->u1.Function) == hook)
+    if (reinterpret_cast<void*>(static_cast<uintptr_t>(addrThunk->u1.Function)) == hook)
         return true;
 
     DWORD oldProt = 0;
     if (!VirtualProtect(&addrThunk->u1.Function, sizeof(void*), PAGE_READWRITE, &oldProt))
         return false;
-    addrThunk->u1.Function = reinterpret_cast<ULONGLONG>(hook);
+    addrThunk->u1.Function = static_cast<decltype(addrThunk->u1.Function)>(reinterpret_cast<uintptr_t>(hook));
     VirtualProtect(&addrThunk->u1.Function, sizeof(void*), oldProt, &oldProt);
     return true;
 }
@@ -910,7 +995,7 @@ static int HookIatSpecsInModule(HMODULE hModule, const IatHookSpec* specs, int s
             {
                 for (; addrThunk->u1.Function; ++addrThunk)
                 {
-                    void* cur = reinterpret_cast<void*>(addrThunk->u1.Function);
+                    void* cur = reinterpret_cast<void*>(static_cast<uintptr_t>(addrThunk->u1.Function));
                     for (int s = 0; s < specCount; ++s)
                     {
                         if (!specs[s].origAddr || cur != specs[s].origAddr) continue;
@@ -932,13 +1017,21 @@ static int HookIatSpecsInModule(HMODULE hModule, const IatHookSpec* specs, int s
 
 static int HookQmlInModule(HMODULE hModule)
 {
-    IatHookSpec spec{
-        "Qt5Qml.dll",
-        kSym_setContextProperty,
-        reinterpret_cast<void*>(g_origSetCtx),
-        reinterpret_cast<void*>(&Hooked_SetContextProperty)
+    IatHookSpec specs[2]{
+        {
+            "Qt5Qml.dll",
+            kSym_setContextProperty,
+            reinterpret_cast<void*>(g_origSetCtx),
+            reinterpret_cast<void*>(&Hooked_SetContextProperty)
+        },
+        {
+            "QmGUI.dll",
+            kSym_qmlViewSetContextProperty,
+            reinterpret_cast<void*>(g_origQmlViewSetCtx),
+            reinterpret_cast<void*>(&Hooked_QmlViewSetContextProperty)
+        }
     };
-    return HookIatSpecsInModule(hModule, &spec, 1);
+    return HookIatSpecsInModule(hModule, specs, 2);
 }
 
 static int HookWindowingInModule(HMODULE hModule)
@@ -957,7 +1050,9 @@ static int HookWindowingInModule(HMODULE hModule)
     add("user32.dll",  "ShowWindow",         reinterpret_cast<void*>(g_origShowWindow),         reinterpret_cast<void*>(&Hooked_ShowWindow));
     add("user32.dll",  "SetWindowPos",       reinterpret_cast<void*>(g_origSetWindowPos),       reinterpret_cast<void*>(&Hooked_SetWindowPos));
     add("user32.dll",  "SetWindowPlacement", reinterpret_cast<void*>(g_origSetWindowPlacement), reinterpret_cast<void*>(&Hooked_SetWindowPlacement));
+#ifdef _WIN64
     add("user32.dll",  "SetWindowLongPtrW",  reinterpret_cast<void*>(g_origSetWindowLongPtrW),  reinterpret_cast<void*>(&Hooked_SetWindowLongPtrW));
+#endif
     add("user32.dll",  "SetWindowLongW",     reinterpret_cast<void*>(g_origSetWindowLongW),     reinterpret_cast<void*>(&Hooked_SetWindowLongW));
     add("user32.dll",  "SetForegroundWindow",reinterpret_cast<void*>(g_origSetForegroundWindow),reinterpret_cast<void*>(&Hooked_SetForegroundWindow));
     add("user32.dll",  "SwitchToThisWindow", reinterpret_cast<void*>(g_origSwitchToThisWindow), reinterpret_cast<void*>(&Hooked_SwitchToThisWindow));
@@ -1071,7 +1166,9 @@ static void ResolveWin32Originals()
         g_origShowWindow          = reinterpret_cast<ShowWindowFn>(GetProcAddress(u32, "ShowWindow"));
         g_origSetWindowPos        = reinterpret_cast<SetWindowPosFn>(GetProcAddress(u32, "SetWindowPos"));
         g_origSetWindowPlacement  = reinterpret_cast<SetWindowPlacementFn>(GetProcAddress(u32, "SetWindowPlacement"));
+#ifdef _WIN64
         g_origSetWindowLongPtrW   = reinterpret_cast<SetWindowLongPtrWFn>(GetProcAddress(u32, "SetWindowLongPtrW"));
+#endif
         g_origSetWindowLongW      = reinterpret_cast<SetWindowLongWFn>(GetProcAddress(u32, "SetWindowLongW"));
         g_origSetForegroundWindow = reinterpret_cast<SetForegroundWindowFn>(GetProcAddress(u32, "SetForegroundWindow"));
         g_origSwitchToThisWindow  = reinterpret_cast<SwitchToThisWindowFn>(GetProcAddress(u32, "SwitchToThisWindow"));
@@ -1097,6 +1194,10 @@ static void TryResolveQtSymbolsImmediate()
     {
         if (!g_origSetCtx) g_origSetCtx = reinterpret_cast<SetCtxPropFn>(GetProcAddress(qml, kSym_setContextProperty));
     }
+    if (HMODULE qmgui = GetModuleHandleW(L"QmGUI.dll"))
+    {
+        if (!g_origQmlViewSetCtx) g_origQmlViewSetCtx = reinterpret_cast<SetCtxPropFn>(GetProcAddress(qmgui, kSym_qmlViewSetContextProperty));
+    }
 }
 
 static bool ResolveQtSymbolsWithRetry()
@@ -1107,8 +1208,9 @@ static bool ResolveQtSymbolsWithRetry()
         Sleep(50);
         TryResolveQtSymbolsImmediate();
     }
-    Log("resolved utf16=%p invokeMethod=%p setContextProperty=%p", g_utf16, g_invoke, g_origSetCtx);
-    return g_utf16 && g_invoke && g_origSetCtx;
+    Log("resolved utf16=%p invokeMethod=%p setContextProperty=%p qmlViewSetCtx=%p",
+        g_utf16, g_invoke, g_origSetCtx, g_origQmlViewSetCtx);
+    return g_utf16 && g_invoke && (g_origSetCtx || g_origQmlViewSetCtx);
 }
 
 static void HookAllModulesSweep()
@@ -1156,14 +1258,20 @@ static bool InvokeClick()
     void* target = g_targetObj.load(std::memory_order_acquire);
     if (!g_invoke || !target) return false;
 
+    const int kQueuedConnection = 2; // Qt::QueuedConnection
+#ifdef _WIN64
     struct alignas(16) GA { const void* data; const char* name; } ga[10];
-    static_assert(sizeof(GA) == 16, "QGenericArgument must be 16 bytes");
-    static_assert(alignof(GA) == 16, "QGenericArgument temporary must be 16-byte aligned");
+    static_assert(sizeof(GA) == 16, "QGenericArgument must be 16 bytes on x64");
+    static_assert(alignof(GA) == 16, "QGenericArgument temporary must be 16-byte aligned on x64");
     memset(ga, 0, sizeof(ga));
 
-    const int kQueuedConnection = 2; // Qt::QueuedConnection
     bool ok = g_invoke(target, g_method, kQueuedConnection,
                        &ga[0], &ga[1], &ga[2], &ga[3], &ga[4], &ga[5], &ga[6], &ga[7], &ga[8], &ga[9]);
+#else
+    QGenArg32 ga{ nullptr, nullptr };
+    bool ok = g_invoke(target, g_method, kQueuedConnection,
+                       ga, ga, ga, ga, ga, ga, ga, ga, ga, ga);
+#endif
     Log("invokeMethod('%s', QueuedConnection) -> %d", g_method, ok ? 1 : 0);
     return ok;
 }
@@ -1367,15 +1475,18 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
         ResolveWin32Originals();
         TryResolveQtSymbolsImmediate();
 
-        HMODULE mainMod = GetModuleHandleW(nullptr);
+        HMODULE mainMod  = GetModuleHandleW(nullptr);
+        HMODULE qmguiMod = GetModuleHandleW(L"QmGUI.dll");
         if (g_cloakMode.load(std::memory_order_acquire))
         {
             RegisterDllNotifications();
             HookWindowingInModule(mainMod);
+            if (qmguiMod) HookWindowingInModule(qmguiMod);
         }
 
-        // Hook Qt5Qml::setContextProperty in the main exe immediately so QML setup is never missed.
+        // Hook Qt5Qml::setContextProperty & QmGUI::QmlView::setContextProperty immediately pre-main.
         HookQmlInModule(mainMod);
+        if (qmguiMod) HookQmlInModule(qmguiMod);
 
         // Notify parent immediately that pre-main hooks are active before WinMain runs.
         SignalLoadedEventIfConfigured();

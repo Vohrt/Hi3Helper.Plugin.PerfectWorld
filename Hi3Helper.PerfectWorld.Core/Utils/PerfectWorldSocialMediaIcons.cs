@@ -66,7 +66,7 @@ internal static class PerfectWorldSocialMediaIcons
             "taptap"                    => "TapTap",
             "hykb"                      => "好游快爆",
             "tjd"                       => "塔吉多",
-            "kf" or "service" or "cs"   => lang switch
+            "kf" or "service" or "cs" or "customer" => lang switch
             {
                 PerfectWorldLang.ZhCn or PerfectWorldLang.ZhTw => "官方客服",
                 PerfectWorldLang.JaJp                          => "カスタマーサポート",
@@ -113,7 +113,7 @@ internal static class PerfectWorldSocialMediaIcons
             "taptap"                    => Taptap,
             "hykb"                      => Hykb,
             "tjd"                       => Tjd,
-            "kf" or "service" or "cs"   => Kf,
+            "kf" or "service" or "cs" or "customer" => Kf,
             "bbs" or "web" or "home"    => Bbs,
             "naver" or "lounge"         => Naver,
             "pay"                       => Pay,

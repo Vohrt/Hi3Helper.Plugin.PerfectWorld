@@ -68,8 +68,10 @@ public sealed partial class PerfectWorldGameLauncher
                     PatchLauncherSettings(silentPlan.SettingsIniPath, silentPlan.Config, settings);
                 }
 
-                long launcherLogStartLength =
-                    silent ? GetLauncherLogLength(silentPlan!.LauncherDir, silentPlan.Config) : 0;
+                var launchStartUtc = DateTime.UtcNow;
+                var launcherLogBaseline = silent
+                    ? CaptureLauncherLogBaseline(silentPlan!.LauncherDir, silentPlan.Config)
+                    : null;
 
                 var autoClickInjected = false;
                 if (silent && silentPlan!.AutoClick is not null)
@@ -108,7 +110,7 @@ public sealed partial class PerfectWorldGameLauncher
                 _ = ReadGameLog(context, token);
 
                 if (silent)
-                    await DriveLauncherSilentlyAsync(silentPlan!, launcherLogStartLength, autoClickInjected, token);
+                    await DriveLauncherSilentlyAsync(silentPlan!, launcherLogBaseline!, launchStartUtc, autoClickInjected, token);
                 else
                     await WaitForProcessExitSafeAsync(activeProcess, gameExecutablePath, token);
 
@@ -418,7 +420,8 @@ public sealed partial class PerfectWorldGameLauncher
         LauncherAutoClickSession? autoClick = null;
         if (silent && wantAutoClick && string.IsNullOrEmpty(userCustomArgument)
             && config.LauncherAutoClickEnabled && !string.IsNullOrEmpty(config.LaunchArgumentsAutoClick)
-            && IsProcessElevated() && LauncherAutoClickSession.TryCreate(config, wantHideLauncher, out autoClick)
+            && IsProcessElevated()
+            && LauncherAutoClickSession.TryCreate(config, startingExecutablePath, wantHideLauncher, out autoClick)
             && autoClick is not null)
         {
             SharedStatic.InstanceLogger.LogInformation(
@@ -601,7 +604,8 @@ public sealed partial class PerfectWorldGameLauncher
         return list.ToArray();
     }
 
-    private static async Task DriveLauncherSilentlyAsync(SilentLaunchPlan plan, long launcherLogStartLength,
+    private static async Task DriveLauncherSilentlyAsync(SilentLaunchPlan plan,
+        Dictionary<string, long> launcherLogBaseline, DateTime launchStartUtc,
         bool autoClickInjected, CancellationToken token)
     {
         var baseNames = plan.Config.LauncherProcessBaseNames ?? [];
@@ -612,7 +616,8 @@ public sealed partial class PerfectWorldGameLauncher
         using var signalCts = CancellationTokenSource.CreateLinkedTokenSource(token);
         var signalTask = Task.CompletedTask;
         if (autoClickActive)
-            signalTask = Task.Run(() => WatchForReadyAndSignalAsync(plan, launcherLogStartLength, signalCts.Token),
+            signalTask = Task.Run(
+                () => WatchForReadyAndSignalAsync(plan, launcherLogBaseline, launchStartUtc, signalCts.Token),
                 CancellationToken.None);
 
         Process? game = await WaitForGameAppearOrAbortAsync(plan.GameExePath, plan.LauncherDir, baseNames, token);
@@ -723,18 +728,53 @@ public sealed partial class PerfectWorldGameLauncher
         });
     }
 
-    private static string ReadLauncherLogFrom(string launcherDir, long launcherLogStartLength,
-        PerfectWorldGameConfig config)
+    private static bool IsAuxiliaryLauncherLogFileName(string fileName)
+    {
+        return fileName.StartsWith("crash", StringComparison.OrdinalIgnoreCase) ||
+               fileName.StartsWith("installpack", StringComparison.OrdinalIgnoreCase) ||
+               fileName.StartsWith("QAVSDK", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static Dictionary<string, long> CaptureLauncherLogBaseline(string launcherDir, PerfectWorldGameConfig config)
+    {
+        var baseline = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            string primaryPath = Path.GetFullPath(Path.Combine(launcherDir, config.LauncherLogRelativePath));
+            if (File.Exists(primaryPath))
+                baseline[primaryPath] = new FileInfo(primaryPath).Length;
+
+            string? logDir = Path.GetDirectoryName(primaryPath);
+            if (!string.IsNullOrEmpty(logDir) && Directory.Exists(logDir))
+            {
+                foreach (string file in Directory.EnumerateFiles(logDir, "*.log"))
+                {
+                    if (IsAuxiliaryLauncherLogFileName(Path.GetFileName(file))) continue;
+                    string full = Path.GetFullPath(file);
+                    baseline[full] = new FileInfo(full).Length;
+                }
+            }
+        }
+        catch
+        {
+            // Best-effort snapshot.
+        }
+
+        return baseline;
+    }
+
+    private static string ReadSingleLogDelta(string fullPath, Dictionary<string, long> baseline)
     {
         try
         {
-            var logPath = Path.Combine(launcherDir, config.LauncherLogRelativePath);
-            if (!File.Exists(logPath)) return string.Empty;
+            if (!File.Exists(fullPath)) return string.Empty;
 
-            using var fs = new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            var from = fs.Length < launcherLogStartLength ? 0 : launcherLogStartLength;
+            long startOffset = baseline.TryGetValue(fullPath, out long recorded) ? recorded : 0;
+            using var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            long from = fs.Length < startOffset ? 0 : startOffset;
+            if (fs.Length == from) return string.Empty;
+
             fs.Seek(from, SeekOrigin.Begin);
-
             using var reader = new StreamReader(fs, Encoding.Latin1);
             return reader.ReadToEnd();
         }
@@ -744,8 +784,54 @@ public sealed partial class PerfectWorldGameLauncher
         }
     }
 
-    private static async Task WatchForReadyAndSignalAsync(SilentLaunchPlan plan, long launcherLogStartLength,
-        CancellationToken token)
+    private static string ReadLauncherLogFrom(string launcherDir, Dictionary<string, long> baseline,
+        DateTime launchStartUtc, PerfectWorldGameConfig config)
+    {
+        try
+        {
+            string primaryPath = Path.GetFullPath(Path.Combine(launcherDir, config.LauncherLogRelativePath));
+            string primaryDelta = ReadSingleLogDelta(primaryPath, baseline);
+
+            // Fast path: configured static log path (e.g. NTEGame.log / P5XGame.log) already has new bytes.
+            if (!string.IsNullOrEmpty(primaryDelta))
+                return primaryDelta;
+
+            // Fallback for pw_sdk launchers using "%1_%2.log" timestamp/PID-suffixed logs under UserData\Log.
+            string? logDir = Path.GetDirectoryName(primaryPath);
+            if (string.IsNullOrEmpty(logDir) || !Directory.Exists(logDir))
+                return string.Empty;
+
+            DateTime thresholdUtc = launchStartUtc.AddSeconds(-3);
+            StringBuilder? combined = null;
+            foreach (string file in Directory.EnumerateFiles(logDir, "*.log"))
+            {
+                string fileName = Path.GetFileName(file);
+                if (IsAuxiliaryLauncherLogFileName(fileName)) continue;
+
+                string full = Path.GetFullPath(file);
+                if (string.Equals(full, primaryPath, StringComparison.OrdinalIgnoreCase)) continue;
+
+                var info = new FileInfo(full);
+                bool hasNewBytes = !baseline.TryGetValue(full, out long prevLen) || info.Length != prevLen;
+                if (!hasNewBytes && info.LastWriteTimeUtc < thresholdUtc) continue;
+
+                string delta = ReadSingleLogDelta(full, baseline);
+                if (string.IsNullOrEmpty(delta)) continue;
+
+                combined ??= new StringBuilder(delta.Length + 128);
+                combined.AppendLine(delta);
+            }
+
+            return combined?.ToString() ?? string.Empty;
+        }
+        catch
+        {
+            return string.Empty;
+        }
+    }
+
+    private static async Task WatchForReadyAndSignalAsync(SilentLaunchPlan plan,
+        Dictionary<string, long> launcherLogBaseline, DateTime launchStartUtc, CancellationToken token)
     {
         var marker = plan.Config.LauncherAutoClickReadyLogMarker;
         if (plan.AutoClick is null || string.IsNullOrEmpty(marker)) return;
@@ -760,7 +846,7 @@ public sealed partial class PerfectWorldGameLauncher
 
         while (!token.IsCancellationRequested)
         {
-            var text = ReadLauncherLogFrom(plan.LauncherDir, launcherLogStartLength, plan.Config);
+            var text = ReadLauncherLogFrom(plan.LauncherDir, launcherLogBaseline, launchStartUtc, plan.Config);
 
             if (!readySignalled && text.Contains(marker, StringComparison.Ordinal))
             {
@@ -800,19 +886,6 @@ public sealed partial class PerfectWorldGameLauncher
 
             try { await Task.Delay(pollIntervalMs, token); }
             catch { return; }
-        }
-    }
-
-    private static long GetLauncherLogLength(string launcherDir, PerfectWorldGameConfig config)
-    {
-        try
-        {
-            var logPath = Path.Combine(launcherDir, config.LauncherLogRelativePath);
-            return File.Exists(logPath) ? new FileInfo(logPath).Length : 0;
-        }
-        catch
-        {
-            return 0;
         }
     }
 

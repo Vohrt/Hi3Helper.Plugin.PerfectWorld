@@ -53,6 +53,14 @@ jobs:
           /p:PublishProfile=ReleasePublish-O2
           -o ./publish_output/Hi3Helper.Plugin.P5X
 
+      - name: Publish Hi3Helper.Plugin.ToF (NativeAOT)
+        run: >
+          dotnet publish Hi3Helper.Plugin.ToF/Hi3Helper.Plugin.ToF.csproj
+          -c Release
+          -r win-x64
+          /p:PublishProfile=ReleasePublish-O2
+          -o ./publish_output/Hi3Helper.Plugin.ToF
+
       - name: Smoke Test NTE Native COM ABI
         shell: pwsh
         run: ./scripts/Test-PerfectWorldNativePlugin.ps1 -DllPath ./publish_output/Hi3Helper.Plugin.NTE/NTE.dll -Game NTE
@@ -60,6 +68,10 @@ jobs:
       - name: Smoke Test P5X Native COM ABI
         shell: pwsh
         run: ./scripts/Test-PerfectWorldNativePlugin.ps1 -DllPath ./publish_output/Hi3Helper.Plugin.P5X/P5X.dll -Game P5X
+
+      - name: Smoke Test ToF Native COM ABI
+        shell: pwsh
+        run: ./scripts/Test-PerfectWorldNativePlugin.ps1 -DllPath ./publish_output/Hi3Helper.Plugin.ToF/ToF.dll -Game ToF
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4

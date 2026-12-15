@@ -217,6 +217,8 @@ public partial class PerfectWorldLauncherApiMedia : LauncherApiMediaBase
                 .ConfigureAwait(false);
         }
 
+        _dynamicBackgroundSet = !string.IsNullOrEmpty(_backgroundImagePath);
+
         PerfectWorldSettingsSnapshot settings = PerfectWorldGameSettingsStore.GetFor(_config).GetSnapshot();
         if (_enableVideo && settings.DynamicVideoBackground &&
             !string.IsNullOrEmpty(videoFile) &&

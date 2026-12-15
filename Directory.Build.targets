@@ -4,7 +4,11 @@
     Never let a global /p:Version=... property leak into referenced submodules (especially Hi3Helper.Plugin.Core,
     whose AssemblyVersion IS PluginStandardVersion = 0.1.7.0).
   -->
-  <ItemGroup Condition="'$(MSBuildProjectName)' == 'Hi3Helper.PerfectWorld.Core' Or '$(MSBuildProjectName)' == 'Hi3Helper.Plugin.NTE' Or '$(MSBuildProjectName)' == 'Hi3Helper.Plugin.P5X'">
+  <PropertyGroup>
+    <_IsPerfectWorldThinPlugin Condition="'$(MSBuildProjectName)' != 'Hi3Helper.Plugin.Core' And $([System.String]::Copy('$(MSBuildProjectName)').StartsWith('Hi3Helper.Plugin.'))">true</_IsPerfectWorldThinPlugin>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(MSBuildProjectName)' == 'Hi3Helper.PerfectWorld.Core' Or '$(_IsPerfectWorldThinPlugin)' == 'true'">
     <ProjectReference Update="@(ProjectReference)">
       <GlobalPropertiesToRemove>%(GlobalPropertiesToRemove);Version;VersionPrefix;VersionSuffix;AssemblyVersion;FileVersion</GlobalPropertiesToRemove>
     </ProjectReference>
@@ -15,7 +19,7 @@
     and bake that exact version into a compile-time GameVersion constant (PluginVersion.Value) so GetPluginVersion()
     works identically across standard and NoReflection NativeAOT publish profiles.
   -->
-  <PropertyGroup Condition="('$(MSBuildProjectName)' == 'Hi3Helper.Plugin.NTE' Or '$(MSBuildProjectName)' == 'Hi3Helper.Plugin.P5X') And '$(PluginVersion)' != ''">
+  <PropertyGroup Condition="'$(_IsPerfectWorldThinPlugin)' == 'true' And '$(PluginVersion)' != ''">
     <Version>$(PluginVersion)</Version>
     <AssemblyVersion>$([System.String]::Copy('$(PluginVersion)').Split('-')[0].Split('+')[0])</AssemblyVersion>
     <FileVersion>$([System.String]::Copy('$(PluginVersion)').Split('-')[0].Split('+')[0])</FileVersion>
@@ -23,7 +27,7 @@
 
   <Target Name="GeneratePluginVersion"
           BeforeTargets="CoreCompile"
-          Condition="'$(MSBuildProjectName)' == 'Hi3Helper.Plugin.NTE' Or '$(MSBuildProjectName)' == 'Hi3Helper.Plugin.P5X'">
+          Condition="'$(_IsPerfectWorldThinPlugin)' == 'true'">
     <PropertyGroup>
       <_PluginVersionSource>$(IntermediateOutputPath)PluginVersion.g.cs</_PluginVersionSource>
       <_PluginVersionRaw Condition="'$(PluginVersion)' != ''">$(PluginVersion)</_PluginVersionRaw>
