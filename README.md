@@ -47,6 +47,7 @@ Most third-party launchers for Perfect World titles force an awkward trade-off: 
 | `Hi3Helper.Plugin.ToF` (`ToF.dll`)   | **Tower of Fantasy**             | `Mainland China`                        | `1256`    | `WmGpLaunch\WmgpMobileGame.exe` *(x86)* |
 |                                      |                                  | `Global` *(EN / JP / KR / SEA unified)* | `1000129` | `HottaLaunch\HottaGame.exe`             |
 |                                      |                                  | `TW/HK/MO`                              | `2000003` | `WmGpLaunch\WmgpMobileGame.exe`         |
+
 Each region across NTE, P5X, and Tower of Fantasy behaves like Collapse's built-in multi-region games: independent install path, independent settings profile, and independent media/news cache.
 
 ## Preview
