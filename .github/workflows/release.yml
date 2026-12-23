@@ -1,30 +1,20 @@
 name: Release Plugin
 
-# Builds the selected game plugin(s), runs the Indexer to produce the Collapse
-# release bundle (per-file Brotli `.br` entries + manifest.json, packed into
-# `<GAME>_<version>_API-<standard>_<yyyyMMdd>.zip`), publishes that zip plus the
-# raw manifest.json + <GAME>.dll onto a GitHub Release, and pushes the auto-update
-# files (manifest.json + every asset it references) into the per-plugin `<GAME>/`
-# folder on the `release` branch that the in-launcher self-updater reads from.
-#
-# The `game` input selects which plugin(s) to release: a single game, or `all`
-# to build and publish every supported game in one run. Trigger it manually
-# from the Actions tab.
+# Unified release workflow for all supported Perfect World plugins (NTE, P5X, ToF):
+# 1. `validate` — enforces strict `A.B.C` version format and verifies the requested
+#    version is strictly greater than all previously published versions (checked across
+#    Git tags, published GitHub Releases, and `release` CDN branch manifests).
+# 2. `build` — builds every supported game plugin in parallel (NativeAOT), strips PDBs
+#    for non-Debug profiles, runs `Indexer.exe`, and executes the PE32+ package gate and
+#    native COM ABI smoke tests. If any game fails, nothing is published.
+# 3. `publish` — atomically pushes all `<GAME>/` auto-update files to the `release` CDN
+#    branch in a single commit, then creates ONE unified GitHub Release (`vA.B.C`) whose
+#    assets contain ONLY each game's `.zip` archive in deterministic order.
 on:
   workflow_dispatch:
     inputs:
-      game:
-        description: 'Which game plugin(s) to release'
-        required: true
-        type: choice
-        options:
-          - all
-          - NTE
-          - P5X
-          - ToF
-        default: all
       version:
-        description: 'Plugin version (e.g. 1.0.0)'
+        description: 'Release version in A.B.C format (must be strictly greater than previous versions, e.g. 1.5.0)'
         required: true
         type: string
       publish_profile:
@@ -45,76 +35,236 @@ on:
         type: boolean
         default: false
 
-# Serialize runs so parallel invocations never race on the shared `release` branch.
+# Serialize runs so parallel invocations never race on version checks,
+# the `release` CDN branch, or GitHub Release creation.
 concurrency:
-  group: release-cdn-branch
+  group: release-pipeline
   cancel-in-progress: false
 
 permissions:
   contents: write
 
 jobs:
-  # Expand the `game` input into a build matrix: one entry per selected game.
-  setup:
+  # Validate version syntax (`A.B.C`) + strict monotonic increase, and resolve
+  # the build configuration and full game list (single source of truth).
+  validate:
     runs-on: ubuntu-latest
     outputs:
-      matrix: ${{ steps.matrix.outputs.matrix }}
+      version: ${{ steps.check.outputs.version }}
+      tag: ${{ steps.check.outputs.tag }}
+      previous_version: ${{ steps.check.outputs.previous_version }}
+      games: ${{ steps.check.outputs.games }}
+      matrix: ${{ steps.check.outputs.matrix }}
+      configuration: ${{ steps.check.outputs.configuration }}
+      remove_symbols: ${{ steps.check.outputs.remove_symbols }}
     steps:
-      - name: Resolve game matrix
-        id: matrix
+      - name: Validate version & resolve build matrix
+        id: check
         shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PROFILE: ${{ inputs.publish_profile }}
+          # Single source of truth for all released plugins (also defines Release asset order).
+          GAMES_JSON: '["NTE","P5X","ToF"]'
         run: |
-          case "${{ github.event.inputs.game }}" in
-            all) echo 'matrix={"game":["NTE","P5X","ToF"]}' >> "$GITHUB_OUTPUT" ;;
-            NTE) echo 'matrix={"game":["NTE"]}' >> "$GITHUB_OUTPUT" ;;
-            P5X) echo 'matrix={"game":["P5X"]}' >> "$GITHUB_OUTPUT" ;;
-            ToF) echo 'matrix={"game":["ToF"]}' >> "$GITHUB_OUTPUT" ;;
-            *) echo "::error::Unknown game '${{ github.event.inputs.game }}'"; exit 1 ;;
-          esac
+          python3 - <<'PY'
+          from __future__ import annotations
 
-  release:
-    needs: setup
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          raw_version = os.environ["INPUT_VERSION"]
+          profile = os.environ["INPUT_PROFILE"]
+          games = json.loads(os.environ["GAMES_JSON"])
+
+          def fail(msg: str) -> None:
+              print(f"::error::{msg}", file=sys.stderr)
+              sys.exit(1)
+
+          # 1. Enforce strict A.B.C format (non-negative integers, no leading zeros, no 'v' prefix).
+          m = re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", raw_version)
+          if not m:
+              fail(
+                  f"Invalid version '{raw_version}'. Version must strictly match A.B.C "
+                  f"(three non-negative integers without leading zeros or 'v' prefix, e.g. 1.5.0)."
+              )
+
+          major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
+          if max(major, minor, patch) > 65535:
+              fail(
+                  f"Invalid version '{raw_version}'. Each version segment must be <= 65535 "
+                  f"(Windows PE AssemblyVersion/FileVersion limit)."
+              )
+          if (major, minor, patch) == (0, 0, 0):
+              fail("Invalid version '0.0.0'. Version must be greater than 0.0.0.")
+
+          target_tuple = (major, minor, patch, 0)
+          target_tag = f"v{raw_version}"
+
+          def run_gh(args: list[str], allow_404: bool = False) -> str | None:
+              proc = subprocess.run(["gh", *args], capture_output=True, text=True)
+              if proc.returncode != 0:
+                  stderr = (proc.stderr or "").strip()
+                  if allow_404 and ("HTTP 404" in stderr or "Not Found" in stderr):
+                      return None
+                  fail(f"GitHub API query failed ({' '.join(args)}): {stderr or proc.stdout.strip()}")
+              return proc.stdout
+
+          # Parse historical versioned tags/releases:
+          # - Unified tags: vA.B.C (or bare A.B.C)
+          # - Legacy tags:  <GAME>@vA.B.C (e.g. NTE@v1.4.0, P5X@v1.4.0, ToF@v1.4.0)
+          tag_re = re.compile(r"^(?:[A-Za-z0-9._-]+@)?v?([0-9]+)\.([0-9]+)\.([0-9]+)(?:\.([0-9]+))?$")
+          manifest_ver_re = re.compile(r"^([0-9]+)\.([0-9]+)\.([0-9]+)(?:\.([0-9]+))?$")
+
+          found_versions: list[tuple[tuple[int, int, int, int], str, str]] = []
+          existing_exact_tags: set[str] = set()
+
+          def record_tag(tag: str, source_prefix: str) -> None:
+              existing_exact_tags.add(tag)
+              tm = tag_re.fullmatch(tag)
+              if not tm:
+                  return
+              vt = (
+                  int(tm.group(1)),
+                  int(tm.group(2)),
+                  int(tm.group(3)),
+                  int(tm.group(4)) if tm.group(4) is not None else 0,
+              )
+              disp = f"{vt[0]}.{vt[1]}.{vt[2]}" if vt[3] == 0 else f"{vt[0]}.{vt[1]}.{vt[2]}.{vt[3]}"
+              found_versions.append((vt, disp, f"{source_prefix}:{tag}"))
+
+          # 2a. Check all Git tags
+          tags_out = run_gh(["api", "--paginate", f"/repos/{repo}/tags?per_page=100", "--jq", ".[].name"])
+          for line in (tags_out or "").splitlines():
+              tag = line.strip()
+              if tag:
+                  record_tag(tag, "tag")
+
+          # 2b. Check all published GitHub Releases (including pre-releases, excluding drafts)
+          rels_out = run_gh([
+              "api",
+              "--paginate",
+              f"/repos/{repo}/releases?per_page=100",
+              "--jq",
+              ".[] | select(.draft == false) | .tag_name",
+          ])
+          for line in (rels_out or "").splitlines():
+              tag = line.strip()
+              if tag:
+                  record_tag(tag, "release")
+
+          # 2c. Check current `release` CDN branch manifests so auto-update version never regresses
+          for game in games:
+              raw_manifest = run_gh(
+                  [
+                      "api",
+                      f"/repos/{repo}/contents/{game}/manifest.json?ref=release",
+                      "-H",
+                      "Accept: application/vnd.github.raw",
+                  ],
+                  allow_404=True,
+              )
+              if raw_manifest is None:
+                  continue
+              try:
+                  manifest = json.loads(raw_manifest.lstrip("\ufeff"))
+              except json.JSONDecodeError as exc:
+                  fail(f"Failed to parse release/{game}/manifest.json: {exc}")
+              pv = str(manifest.get("PluginVersion", "")).strip()
+              mm = manifest_ver_re.fullmatch(pv)
+              if mm:
+                  vt = (
+                      int(mm.group(1)),
+                      int(mm.group(2)),
+                      int(mm.group(3)),
+                      int(mm.group(4)) if mm.group(4) is not None else 0,
+                  )
+                  disp = f"{vt[0]}.{vt[1]}.{vt[2]}" if vt[3] == 0 else f"{vt[0]}.{vt[1]}.{vt[2]}.{vt[3]}"
+                  found_versions.append((vt, disp, f"cdn:release/{game}/manifest.json"))
+
+          if target_tag in existing_exact_tags:
+              fail(f"Tag or release '{target_tag}' already exists. Choose a higher version.")
+
+          previous_version = "none"
+          if found_versions:
+              max_tuple = max(item[0] for item in found_versions)
+              max_entries = [item for item in found_versions if item[0] == max_tuple]
+              previous_version = max_entries[0][1]
+              sources = ", ".join(sorted({item[2] for item in max_entries}))
+              print(f"Highest previously published version: {previous_version} ({sources})")
+
+              if target_tuple <= max_tuple:
+                  fail(
+                      f"Requested version '{raw_version}' must be strictly greater than "
+                      f"the highest existing version '{previous_version}' (found in: {sources})."
+                  )
+          else:
+              print("No previously published versions found; accepting initial release.")
+
+          print(f"Version check passed: {raw_version} > {previous_version} (tag: {target_tag})")
+
+          # 3. Resolve MSBuild configuration & PDB stripping policy (mirrors CompileAOTAndShip.bat).
+          if profile.startswith("DebugNoReflection"):
+              configuration = "DebugNoReflection"
+          elif profile.startswith("ReleaseNoReflection"):
+              configuration = "ReleaseNoReflection"
+          elif profile.startswith("Debug"):
+              configuration = "Debug"
+          else:
+              configuration = "Release"
+
+          remove_symbols = "false" if profile.startswith("Debug") else "true"
+          matrix_json = json.dumps({"game": games}, separators=(",", ":"))
+          games_compact = json.dumps(games, separators=(",", ":"))
+
+          print(f"Resolved build config: profile={profile} -> configuration={configuration}, remove_symbols={remove_symbols}")
+          print(f"Games to release (in order): {', '.join(games)}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={raw_version}\n")
+              out.write(f"tag={target_tag}\n")
+              out.write(f"previous_version={previous_version}\n")
+              out.write(f"games={games_compact}\n")
+              out.write(f"matrix={matrix_json}\n")
+              out.write(f"configuration={configuration}\n")
+              out.write(f"remove_symbols={remove_symbols}\n")
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as sf:
+                  sf.write("### Release Validation Passed\n\n")
+                  sf.write(f"- **Tag / Version**: `{target_tag}` (`{raw_version}`)\n")
+                  sf.write(f"- **Previous Latest**: `{previous_version}`\n")
+                  sf.write(f"- **Games**: {', '.join(f'`{g}`' for g in games)}\n")
+                  sf.write(f"- **Profile / Config**: `{profile}` -> `{configuration}` (strip PDB: `{remove_symbols}`)\n")
+          PY
+
+  # Build, index, and verify every game plugin in parallel. Any single failure
+  # aborts the pipeline before anything is pushed or released.
+  build:
+    needs: validate
     runs-on: windows-latest
-    # max-parallel: 1 keeps the per-game legs sequential so each one clones the
-    # `release` branch after the previous leg has pushed its folder — no push race.
     strategy:
-      max-parallel: 1
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
+      fail-fast: true
+      matrix: ${{ fromJSON(needs.validate.outputs.matrix) }}
     steps:
       - name: Checkout code (with submodules)
         uses: actions/checkout@v7
         with:
-          fetch-depth: 0
+          fetch-depth: 1
           submodules: recursive
-          ref: ${{ github.ref }}
+          ref: ${{ github.sha }}
 
       - name: Setup .NET 11.0
         uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 11.0.x
-
-      # The NoReflection publish profiles must be paired with their matching
-      # build configuration (they define USELIGHTWEIGHTJSONPARSER). This mirrors
-      # the mapping in CompileAOTAndShip.bat.
-      - name: Resolve build configuration from publish profile
-        id: cfg
-        shell: pwsh
-        run: |
-          $publishProfile = "${{ github.event.inputs.publish_profile }}"
-          $cfg = switch -Wildcard ($publishProfile) {
-            'DebugNoReflection*'   { 'DebugNoReflection' }
-            'ReleaseNoReflection*' { 'ReleaseNoReflection' }
-            'Debug*'               { 'Debug' }
-            default                { 'Release' }
-          }
-          # Mirror CompileAOTAndShip.bat's _isRemoveSymbol: strip debug symbols for
-          # every profile except the Debug ones. Stripping keeps the auto-update
-          # bundle small - the NativeAOT PDB alone is ~34 MB per game.
-          $removeSymbols = if ($publishProfile -like 'Debug*') { 'false' } else { 'true' }
-          "configuration=$cfg"            >> $env:GITHUB_OUTPUT
-          "remove_symbols=$removeSymbols" >> $env:GITHUB_OUTPUT
-          Write-Host "publish_profile=$publishProfile -> configuration=$cfg, remove_symbols=$removeSymbols"
 
       - name: Restore
         run: dotnet restore Hi3Helper.Plugin.PerfectWorld.slnx --runtime win-x64
@@ -126,19 +276,17 @@ jobs:
         # build and the Indexer rejects the (non-native) plugin DLL.
         run: >
           dotnet publish Hi3Helper.Plugin.${{ matrix.game }}/Hi3Helper.Plugin.${{ matrix.game }}.csproj
-          --configuration ${{ steps.cfg.outputs.configuration }}
+          --configuration ${{ needs.validate.outputs.configuration }}
           --runtime win-x64
-          /p:PublishProfile=${{ github.event.inputs.publish_profile }}
-          /p:PluginVersion=${{ github.event.inputs.version }}
+          /p:PublishProfile=${{ inputs.publish_profile }}
+          /p:PluginVersion=${{ needs.validate.outputs.version }}
           -o ./publish_output
 
       # Mirror CompileAOTAndShip.bat's :RemovePDBIfNotDebug step: drop the PDBs from
       # the publish output before indexing so they never enter manifest.json, the
-      # release zip, or the auto-update CDN branch. The launcher's self-updater would
-      # otherwise have to download the ~34 MB NativeAOT PDB on every update. Skipped
-      # for Debug profiles so debug builds keep their symbols.
+      # release zip, or the auto-update CDN branch. Skipped for Debug profiles.
       - name: Strip debug symbols (non-Debug profiles)
-        if: steps.cfg.outputs.remove_symbols == 'true'
+        if: needs.validate.outputs.remove_symbols == 'true'
         shell: pwsh
         run: |
           $pdbs = @(Get-ChildItem ./publish_output -Recurse -File -Filter *.pdb)
@@ -154,7 +302,7 @@ jobs:
           }
 
       # Indexer.exe (committed at the repo root) reads the published plugin,
-      # writes manifest.json, Brotli-compresses every asset and packs the
+      # writes manifest.json, Brotli-compresses every asset, and packs the
       # release zip inside ./publish_output.
       - name: Run Indexer (manifest + release zip)
         run: .\Indexer.exe .\publish_output
@@ -165,8 +313,8 @@ jobs:
           $gateParams = @{
             PublishDir            = './publish_output'
             Game                  = '${{ matrix.game }}'
-            ExpectedPluginVersion = '${{ github.event.inputs.version }}'
-            AllowSymbols          = ('${{ steps.cfg.outputs.remove_symbols }}' -eq 'false')
+            ExpectedPluginVersion = '${{ needs.validate.outputs.version }}'
+            AllowSymbols          = ('${{ needs.validate.outputs.remove_symbols }}' -eq 'false')
           }
           & ./scripts/Test-PerfectWorldPackage.ps1 @gateParams
 
@@ -176,109 +324,294 @@ jobs:
           ./scripts/Test-PerfectWorldNativePlugin.ps1
           -DllPath ./publish_output/${{ matrix.game }}.dll
           -Game ${{ matrix.game }}
-          -ExpectedPluginVersion ${{ github.event.inputs.version }}
+          -ExpectedPluginVersion ${{ needs.validate.outputs.version }}
 
-      - name: List produced artifacts
+      - name: Stage release zip & auto-update CDN files
         shell: pwsh
-        run: Get-ChildItem ./publish_output -Recurse -File | Select-Object Length, FullName | Format-Table -AutoSize
-
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ matrix.game }}@v${{ github.event.inputs.version }}
-          name: ${{ matrix.game }} v${{ github.event.inputs.version }}
-          generate_release_notes: true
-          prerelease: ${{ github.event.inputs.prerelease }}
-          files: |
-            ./publish_output/*.zip
-            ./publish_output/manifest.json
-            ./publish_output/${{ matrix.game }}.dll
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      # Stage manifest.json plus EVERY asset the manifest references, mirroring
-      # publish_output's directory layout under ./cdn-stage. The launcher's managed
-      # self-updater downloads *all* assets listed in manifest.json, so the CDN
-      # branch must host every one of them. If any asset is missing (404), the whole
-      # update aborts and the plugin can never move past its current version, which
-      # shows up as an endless "update available -> restart -> still outdated" loop.
-      - name: Stage auto-update CDN files (manifest + all referenced assets)
-        shell: pwsh
+          GAME: ${{ matrix.game }}
         run: |
-          $src   = "publish_output"
-          $stage = "cdn-stage"
-          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          $ErrorActionPreference = 'Stop'
+          $src      = './publish_output'
+          $zipStage = './bundle/release-zip'
+          $cdnStage = "./bundle/cdn-stage/$env:GAME"
 
-          $manifestPath = Join-Path $src "manifest.json"
-          if (-not (Test-Path -LiteralPath $manifestPath)) {
-            Write-Error "manifest.json not found in $src"; exit 1
+          if (Test-Path './bundle') { Remove-Item './bundle' -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $zipStage, $cdnStage | Out-Null
+
+          # Stage ONLY the single release .zip for GitHub Releases.
+          $zips = @(Get-ChildItem -LiteralPath $src -File -Filter "$($env:GAME)_*.zip")
+          if ($zips.Count -ne 1) {
+            Write-Error "Expected exactly 1 release zip matching '$($env:GAME)_*.zip' in $src, found $($zips.Count)."
+            exit 1
           }
-          Copy-Item -LiteralPath $manifestPath -Destination (Join-Path $stage "manifest.json") -Force
+          Copy-Item -LiteralPath $zips[0].FullName -Destination (Join-Path $zipStage $zips[0].Name) -Force
+
+          # Stage manifest.json + EVERY asset referenced by manifest.json for the `release` CDN branch.
+          $manifestPath = Join-Path $src 'manifest.json'
+          if (-not (Test-Path -LiteralPath $manifestPath)) {
+            Write-Error "manifest.json not found in $src"
+            exit 1
+          }
+          Copy-Item -LiteralPath $manifestPath -Destination (Join-Path $cdnStage 'manifest.json') -Force
 
           $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
           foreach ($asset in $manifest.Assets) {
             $rel  = $asset.FilePath
-            $from = Join-Path $src   $rel
-            $to   = Join-Path $stage $rel
+            $from = Join-Path $src $rel
+            $to   = Join-Path $cdnStage $rel
             if (-not (Test-Path -LiteralPath $from)) {
-              Write-Error "Manifest asset missing from publish output: $rel"; exit 1
+              Write-Error "Manifest asset missing from publish output: $rel"
+              exit 1
             }
             New-Item -ItemType Directory -Force -Path (Split-Path -Path $to -Parent) | Out-Null
             Copy-Item -LiteralPath $from -Destination $to -Force
           }
-          Write-Host "Staged manifest.json + $($manifest.Assets.Count) assets into $stage"
 
-      # The in-launcher self-updater (SelfUpdate.cs) reads manifest.json and all the
-      # assets it lists from the per-plugin folder on the `release` branch, served via
-      # raw.githubusercontent.com. Publish the complete staged set there so the managed
-      # update can download every asset. Uses the built-in GITHUB_TOKEN (same-repo
-      # push) — no extra secret required.
+          Write-Host "Staged release zip: $($zips[0].Name) ($([math]::Round($zips[0].Length / 1MB, 2)) MB)"
+          Write-Host "Staged CDN files: manifest.json + $($manifest.Assets.Count) asset(s)"
+          Get-ChildItem './bundle' -Recurse -File | Select-Object Length, FullName | Format-Table -AutoSize
+
+      - name: Upload game bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle-${{ matrix.game }}
+          path: ./bundle
+          retention-days: 1
+          if-no-files-found: error
+
+  # Atomically publish all games to the `release` auto-update CDN branch and create
+  # ONE unified GitHub Release (`vA.B.C`) containing only the ordered `.zip` archives.
+  publish:
+    needs: [validate, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all game bundles
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-bundle-*
+          path: ./staging
+          merge-multiple: true
+
+      - name: Verify staged bundles & prepare ordered zip assets
+        shell: bash
+        env:
+          GAMES_JSON: ${{ needs.validate.outputs.games }}
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          from __future__ import annotations
+
+          import base64
+          import glob
+          import hashlib
+          import json
+          import os
+          import sys
+          import zipfile
+
+          games = json.loads(os.environ["GAMES_JSON"])
+          version = os.environ["VERSION"]
+          zip_dir = os.path.abspath("./staging/release-zip")
+          cdn_root = os.path.abspath("./staging/cdn-stage")
+
+          def fail(msg: str) -> None:
+              print(f"::error::{msg}", file=sys.stderr)
+              sys.exit(1)
+
+          if not os.path.isdir(zip_dir):
+              fail(f"Release zip staging directory missing: {zip_dir}")
+
+          all_staged_entries = sorted(os.listdir(zip_dir))
+          for entry in all_staged_entries:
+              full = os.path.join(zip_dir, entry)
+              if not os.path.isfile(full) or not entry.endswith(".zip"):
+                  fail(f"Unexpected non-zip file in release-zip stage: {entry}")
+
+          if len(all_staged_entries) != len(games):
+              fail(
+                  f"Expected exactly {len(games)} zip files (for {games}), "
+                  f"found {len(all_staged_entries)}: {all_staged_entries}"
+              )
+
+          def check_md5(file_path: str, expected_hash: str) -> None:
+              actual = hashlib.md5()
+              with open(file_path, "rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      actual.update(chunk)
+              actual_hex = actual.hexdigest().upper()
+
+              h = expected_hash.strip()
+              if len(h) == 32 and all(c in "0123456789abcdefABCDEF" for c in h):
+                  expected_hex = h.upper()
+              else:
+                  decoded = base64.b64decode(h)
+                  if len(decoded) != 16:
+                      fail(f"Invalid MD5 hash for {file_path}: {h}")
+                  expected_hex = decoded.hex().upper()
+
+              if actual_hex != expected_hex:
+                  fail(f"MD5 mismatch for {file_path}: expected {expected_hex}, got {actual_hex}")
+
+          ordered_zips: list[str] = []
+          table_rows: list[str] = []
+
+          for game in games:
+              matches = sorted(glob.glob(os.path.join(zip_dir, f"{game}_*.zip")))
+              if len(matches) != 1:
+                  fail(f"Expected exactly 1 zip for '{game}', found {len(matches)}: {matches}")
+              zip_path = matches[0]
+              zip_name = os.path.basename(zip_path)
+              zip_size_mb = os.path.getsize(zip_path) / (1024 * 1024)
+
+              with zipfile.ZipFile(zip_path, "r") as zf:
+                  names = zf.namelist()
+                  if not any(n.lower() == "manifest.json" for n in names):
+                      fail(f"Zip '{zip_name}' does not contain manifest.json")
+
+              manifest_path = os.path.join(cdn_root, game, "manifest.json")
+              if not os.path.isfile(manifest_path):
+                  fail(f"Missing CDN manifest for '{game}': {manifest_path}")
+
+              with open(manifest_path, "r", encoding="utf-8-sig") as mf:
+                  manifest = json.load(mf)
+
+              assets = manifest.get("Assets") or []
+              if not assets:
+                  fail(f"CDN manifest for '{game}' lists zero assets.")
+
+              for asset in assets:
+                  rel = str(asset["FilePath"]).replace("\\", "/")
+                  asset_path = os.path.join(cdn_root, game, rel)
+                  if not os.path.isfile(asset_path):
+                      fail(f"Missing CDN asset for '{game}': {rel}")
+                  file_hash = str(asset.get("FileHash", "")).strip()
+                  if file_hash:
+                      check_md5(asset_path, file_hash)
+
+              ordered_zips.append(zip_path)
+              table_rows.append(f"| **{game}** | `{zip_name}` | {zip_size_mb:.2f} MB |")
+              print(f"Verified {game}: zip={zip_name} ({zip_size_mb:.2f} MB), cdn_assets={len(assets)}")
+
+          with open("./staging/ordered_zips.txt", "w", encoding="utf-8") as zout:
+              for zp in ordered_zips:
+                  zout.write(zp + "\n")
+
+          with open("./staging/release_notes_header.md", "w", encoding="utf-8") as nout:
+              nout.write("### Included Plugins\n\n")
+              nout.write("| Game | Release Package | Size |\n")
+              nout.write("| :--- | :-------------- | ---: |\n")
+              for row in table_rows:
+                  nout.write(row + "\n")
+
+          print(f"Prepared {len(ordered_zips)} ordered zip asset(s) for v{version}.")
+          PY
+
+      # Publish ALL games' auto-update files (`<GAME>/manifest.json` + referenced assets)
+      # to the `release` CDN branch in ONE atomic commit. Running this step before
+      # `gh release create` ensures the CDN is ready before the release is announced and
+      # keeps re-running a transiently failed `publish` job cleanly idempotent.
       - name: Publish auto-update files to the release CDN branch
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          SHORT: ${{ matrix.game }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GAMES_JSON: ${{ needs.validate.outputs.games }}
+          VERSION: ${{ needs.validate.outputs.version }}
           CDN_BRANCH: release
         run: |
           set -euo pipefail
 
-          STAGE="cdn-stage"
           WORKDIR="cdn-branch"
           REMOTE="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-
-          if [ ! -f "${STAGE}/manifest.json" ]; then
-            echo "::error::${STAGE}/manifest.json not found (the staging step must run first)"
-            exit 1
-          fi
 
           git config --global user.name  "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
 
-          # Clone the CDN branch if it already exists, otherwise start a fresh orphan branch.
           if git ls-remote --exit-code --heads "${REMOTE}" "${CDN_BRANCH}" >/dev/null 2>&1; then
             git clone --branch "${CDN_BRANCH}" --single-branch --depth 1 "${REMOTE}" "${WORKDIR}"
           else
-            git clone --depth 1 "${REMOTE}" "${WORKDIR}"
+            git init "${WORKDIR}"
             git -C "${WORKDIR}" checkout --orphan "${CDN_BRANCH}"
-            git -C "${WORKDIR}" rm -rf . >/dev/null 2>&1 || true
           fi
 
           # Keep every published file byte-exact; the updater verifies each asset's MD5 hash.
           git -C "${WORKDIR}" config core.autocrlf false
           printf '* -text\n' > "${WORKDIR}/.gitattributes"
 
-          # Replace the game's folder wholesale so assets removed between versions don't
-          # linger on the CDN and drift out of sync with the manifest.
-          rm -rf "${WORKDIR:?}/${SHORT}"
-          mkdir -p "${WORKDIR}/${SHORT}"
-          cp -R "${STAGE}/." "${WORKDIR}/${SHORT}/"
+          mapfile -t GAMES < <(jq -r '.[]' <<<"${GAMES_JSON}")
+          for SHORT in "${GAMES[@]}"; do
+            SRC="./staging/cdn-stage/${SHORT}"
+            if [ ! -f "${SRC}/manifest.json" ]; then
+              echo "::error::Missing ${SRC}/manifest.json"
+              exit 1
+            fi
+            rm -rf "${WORKDIR:?}/${SHORT}"
+            mkdir -p "${WORKDIR}/${SHORT}"
+            cp -R "${SRC}/." "${WORKDIR}/${SHORT}/"
+          done
 
           git -C "${WORKDIR}" add -A
           if git -C "${WORKDIR}" diff --cached --quiet; then
-            echo "No auto-update changes to publish."
-            exit 0
+            echo "No auto-update changes to publish on '${CDN_BRANCH}'."
+          else
+            GAME_LIST="$(jq -r 'join(", ")' <<<"${GAMES_JSON}")"
+            git -C "${WORKDIR}" commit -m "Publish v${VERSION} auto-update files (${GAME_LIST})"
+            git -C "${WORKDIR}" push "${REMOTE}" "HEAD:${CDN_BRANCH}"
           fi
 
-          git -C "${WORKDIR}" commit -m "Publish ${SHORT} v${{ github.event.inputs.version }} auto-update files"
-          git -C "${WORKDIR}" push "${REMOTE}" "HEAD:${CDN_BRANCH}"
+      - name: Create unified GitHub Release (zip assets only)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          TARGET_SHA: ${{ github.sha }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          IS_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+
+          mapfile -t ZIP_FILES < ./staging/ordered_zips.txt
+          if [ "${#ZIP_FILES[@]}" -eq 0 ]; then
+            echo "::error::No release zip files staged."
+            exit 1
+          fi
+
+          # Final guard: strictly allow ONLY .zip files as GitHub Release assets.
+          for z in "${ZIP_FILES[@]}"; do
+            if [[ "$z" != *.zip ]] || [ ! -f "$z" ]; then
+              echo "::error::Refusing to publish non-zip or missing asset: $z"
+              exit 1
+            fi
+          done
+
+          NOTES_HEADER="$(cat ./staging/release_notes_header.md)"
+
+          ARGS=(
+            release create "${TAG}"
+            "${ZIP_FILES[@]}"
+            --repo "${GITHUB_REPOSITORY}"
+            --title "${TAG}"
+            --target "${TARGET_SHA}"
+            --notes "${NOTES_HEADER}"
+            --generate-notes
+          )
+
+          if [ "${IS_PRERELEASE}" = "true" ]; then
+            ARGS+=(--prerelease)
+          fi
+
+          RELEASE_URL="$(gh "${ARGS[@]}" | tail -n 1)"
+          echo "Published unified GitHub Release: ${RELEASE_URL}"
+
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              echo "### Unified Release Published"
+              echo ""
+              echo "- **Release**: [${TAG}](${RELEASE_URL})"
+              echo "- **CDN Branch**: \`release\`"
+              echo ""
+              cat ./staging/release_notes_header.md
+            } >> "${GITHUB_STEP_SUMMARY}"
+          fi

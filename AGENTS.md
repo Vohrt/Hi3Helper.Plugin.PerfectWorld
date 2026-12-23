@@ -81,9 +81,9 @@ dotnet publish Hi3Helper.Plugin.ToF\Hi3Helper.Plugin.ToF.csproj -c Release -r wi
 .\scripts\Test-PerfectWorldPackage.ps1 -PublishDir <dir> -Game ToF -ExpectedPluginVersion 1.4.0
 .\scripts\Test-PerfectWorldNativePlugin.ps1 -DllPath <dir>\ToF.dll -Game ToF -ExpectedPluginVersion 1.4.0
 
-# 6. 触发 GitHub Actions 正式发版并监控
+# 6. 触发 GitHub Actions 统一正式发版（仅支持全游戏一次性发布为单一 `vA.B.C` Release，且版本号须严格大于历史版本，资产仅保留各游戏 `.zip`）
 $env:PATH = "C:\Program Files\GitHub CLI;$env:PATH"
-gh workflow run release.yml -R Vohrt/Hi3Helper.Plugin.PerfectWorld --ref main -f game=all -f version=1.4.0 -f publish_profile=ReleasePublish-O2 -f prerelease=false
+gh workflow run release.yml -R Vohrt/Hi3Helper.Plugin.PerfectWorld --ref main -f version=1.5.0 -f publish_profile=ReleasePublish-O2 -f prerelease=false
 ```
 
 ---
